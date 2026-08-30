@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Arga-Mods */
 
-import { ADR } from "./adr-constants.js";
+import { ADR, adrSwadeMechanicsOffered, adrDieTypeLabel, adrDiceTypesDefault, adrIsFudge, adrSignedNumber, adrKeepModifier, adrCthulhuMode } from "./adr-constants.js";
 import { DiceForm, buildHiddenInfoHTML, adrExplodingModifier, adrBuildDieResults } from "./adr-dice-form.js";
 import { RequestRollForm } from "./adr-request-roll-form.js";
 import {
@@ -13,13 +13,52 @@ import {
   freeRollSubject,
   subjectBennies,
   subjectSpendBenny,
+  subjectRefundBenny,
   subjectCanClick,
 } from "./adr-benny-helpers.js";
 
 let globalDiceForm;
+
+/**
+ * Dice-So-Nice-Animation unter Wahrung des Sichtbarkeits-Modus: Bei Whisper-/
+ * Blind-Nachrichten sehen nur die Empfänger die 3D-Würfel, sonst leakt die
+ * Animation verdeckte Würfe an alle Clients.
+ */
+async function _adrShowRoll3d(roll, message) {
+  if (!game.dice3d || !roll) return;
+  const whisperUsers = (message?.whisper ?? [])
+    .map(id => game.users.get(id))
+    .filter(Boolean);
+  try {
+    // DSNs blind-Parameter heißt "auf dem AUSLÖSENDEN Client nicht anzeigen" —
+    // bewusst false: Der Klicker ist bei verdeckten Würfen stets legitimer
+    // Empfänger, die Whisper-Liste beschränkt die übrigen Clients bereits.
+    await game.dice3d.showForRoll(
+      roll, game.user, true,
+      whisperUsers.length ? whisperUsers : null,
+      false
+    );
+  } catch (e) { /* */ }
+}
+
+/** true, wenn die Nachricht nicht öffentlich ist (Whisper oder Blind). */
+function _adrIsHiddenMessage(message) {
+  return !!message && ((message.whisper ?? []).length > 0 || !!message.blind);
+}
 let globalRequestRollForm;
 
 Hooks.once("init", async () => {
+  // Foundry bindet seinen Zeitstempel-Timer beim Anlegen des Chat-Logs an die
+  // Prototyp-Methode; die Erweiterung muss deshalb vor dem Anlegen greifen.
+  const ChatLog = foundry.applications?.sidebar?.tabs?.ChatLog;
+  if (ChatLog?.prototype?.updateTimestamps) {
+    const original = ChatLog.prototype.updateTimestamps;
+    ChatLog.prototype.updateTimestamps = function (...args) {
+      const result = original.apply(this, args);
+      adrApplyCompactTimestamps();
+      return result;
+    };
+  }
   await _loadHandlebarTemplates();
   _registerGameSettings();
 });
@@ -37,11 +76,9 @@ let _adrReorderCount = 0;         // Repositionierungen im aktuellen Render-Zykl
 const ADR_REORDER_LIMIT = 20;     // > Limit pro Render-Zyklus => Tauziehen => Observer trennen
 
 /**
- * Hält den ADR-Eintrag als letztes Element der Steuerungsleiste.
- * Endlosschleifen-Schutz: zählt Repositionierungen pro Render-Zyklus —
- * wird das Limit überschritten (ein anderes Modul kämpft ebenfalls um den
- * letzten Platz), trennt ADR seinen eigenen Observer und gibt den Platz auf.
- * Das Spiel bleibt so in jedem Fall flüssig.
+ * Hält den ADR-Eintrag als letztes Element der Steuerungsleiste. Überschreitet
+ * die Zahl der Repositionierungen pro Render-Zyklus das Limit (ein anderes
+ * Modul kämpft um denselben Platz), wird der Observer getrennt — kein Endlos-Tauziehen.
  */
 function _adrEnsureControlLast(container, node) {
   if (!container || !node) return;
@@ -56,7 +93,6 @@ function _adrEnsureControlLast(container, node) {
   container.appendChild(node);
 }
 
-/** Würfelfenster öffnen bzw. schließen. */
 function _adrToggleDiceForm() {
   if (!globalDiceForm) globalDiceForm = new DiceForm();
   if (globalDiceForm.rendered) globalDiceForm.close();
@@ -96,10 +132,8 @@ Hooks.on("getSceneControlButtons", (controls) => {
   }
 });
 
-/* Manueller DOM-Injection-Fallback: erzeugt den ADR-Eintrag als eigenes
- * <li> in der Szenen-Steuerungsleiste (dem <menu>), unten links, außerhalb
- * der Figurensteuerung.
- * Robustes Unten-Halten in drei Stufen:
+/* DOM-Injection: eigenes <li> in der Szenen-Steuerungsleiste, außerhalb der
+ * Figurensteuerung. Unten-Halten in drei Stufen:
  *   - order:9999 inline (am <li>)        — CSS-Flex-Reihenfolge
  *   - Stufe 1: verzögertes Nach-Anhängen — gewinnt gegen denselben Render
  *   - Stufe 2: MutationObserver          — gewinnt auch gegen späte Einschübe
@@ -108,8 +142,7 @@ Hooks.on("renderSceneControls", (_app, html) => {
   const root = html instanceof HTMLElement ? html : html?.[0];
   if (!root) return;
 
-  // ADR-Eintrag holen oder neu erzeugen. `item` ist das <li> der Leiste
-  // (im Struktur-Fallback der Button selbst).
+  // `item` ist das <li> der Leiste (im Struktur-Fallback der Button selbst).
   const existingBtn = root.querySelector(`[data-control="${ADR_CONTROL_KEY}"]`);
   const item = existingBtn ? (existingBtn.closest("li") ?? existingBtn)
                            : _adrInjectControlButton(root);
@@ -118,37 +151,25 @@ Hooks.on("renderSceneControls", (_app, html) => {
   const container = item.parentElement;   // die echte Steuerungsleiste (<menu>/<ol>)
   if (!container) return;
 
-  // Neuer Render-Zyklus: Tauzieh-Zähler zurücksetzen, alten Observer trennen.
   _adrReorderCount = 0;
   _adrControlObserver?.disconnect();
 
-  // Stufe 1: nach allen synchronen Render-Hooks der anderen Module einmal
-  // ans Ende schieben — gewinnt gegen alles aus diesem Render-Durchlauf.
+  // Stufe 1: nach den synchronen Render-Hooks der anderen Module ans Ende schieben.
   requestAnimationFrame(() => _adrEnsureControlLast(container, item));
 
-  // Stufe 2: Observer hält den Eintrag dauerhaft als letztes Element,
-  // auch gegen Module, die ihren Eintrag erst deutlich später einschieben.
+  // Stufe 2: Observer gegen Module, die ihren Eintrag erst später einschieben.
   _adrControlObserver = new MutationObserver(() => _adrEnsureControlLast(container, item));
   _adrControlObserver.observe(container, { childList: true });
 });
 
 /**
- * Erzeugt den ADR-Eintrag für die Szenen-Steuerungsleiste.
- *
- * Foundry v14 baut jedes Steuerungs-Symbol als
- *   <li><button data-control="…">…</button></li>.
- * Diese Funktion klont das <li>-Wrapper eines vorhandenen Controls (Notes)
- * als Vorlage, baut es auf die ADR-Identität um und hängt es als
- * EIGENSTÄNDIGES <li> an die echte Leiste (das <menu>/<ol>) an — NICHT in
- * das <li> eines fremden Controls hinein.
- *
- * Fallback: Findet sich kein <li>-Wrapper (abweichende Struktur), wird wie
- * früher der Button selbst geklont und an dessen Elternelement gehängt.
- *
+ * Erzeugt den ADR-Eintrag der Szenen-Steuerungsleiste: klont das <li> eines
+ * vorhandenen Controls (Foundry v14: <li><button data-control>), baut es auf
+ * die ADR-Identität um und hängt es als EIGENES <li> an die Leiste — nie in
+ * das <li> eines fremden Controls. Ohne <li>-Wrapper wird der Button selbst geklont.
  * @returns {HTMLElement|null} das eingehängte äußere Element (<li> bzw. Button)
  */
 function _adrInjectControlButton(root) {
-  // 1) Vorlage-Button eines vorhandenen Controls finden.
   const tplButton =
     root.querySelector(`[data-control="notes"]`) ??
     root.querySelector(`[data-control]`);
@@ -158,19 +179,17 @@ function _adrInjectControlButton(root) {
     return null;
   }
 
-  // 2) <li>-Wrapper bestimmen; Fallback auf den Button selbst.
   const tplItem = tplButton.closest("li") ?? tplButton;
   const hasLiWrapper = tplItem !== tplButton;
 
-  // 3) Zielcontainer = Elternelement des Wrappers = die echte Leiste.
   const container = tplItem.parentElement;
   if (!container) return null;
 
-  // 4) Vorlage tief klonen (Event-Listener werden dabei NICHT mitkopiert).
+  // cloneNode kopiert keine Event-Listener mit.
   const outer = tplItem.cloneNode(true);
 
-  // 5) Inneren Button bestimmen. Falls das Vorlage-<li> durch frühere
-  //    (Fremd-)Injektionen mehrere Buttons enthält, nur den ersten behalten.
+  // Enthält das Vorlage-<li> durch fremde Injektionen mehrere Buttons,
+  // bleibt nur der erste.
   let inner;
   if (hasLiWrapper) {
     const buttons = outer.querySelectorAll("button");
@@ -184,7 +203,6 @@ function _adrInjectControlButton(root) {
     return null;
   }
 
-  // 6) Active/Selected-Zustand rekursiv entfernen.
   const stripState = (el) => {
     el.classList?.remove?.("active", "selected", "control-active", "ui-active",
                            "control-tool-active", "active-tool");
@@ -194,11 +212,11 @@ function _adrInjectControlButton(root) {
   stripState(outer);
   outer.querySelectorAll("*").forEach(stripState);
 
-  // 7) Alle Icon-Träger entfernen — V13/V14 kann <i>, <svg>, <img>, <picture> nutzen.
+  // V13/V14 kann <i>, <svg>, <img>, <picture> als Icon-Träger nutzen.
   outer.querySelectorAll("i, svg, img, picture").forEach(el => el.remove());
 
-  // 8) FontAwesome-Klassen strippen, sonst erscheint das Vorlage-Icon
-  //    (z.B. Bookmark) zusätzlich per ::before-Pseudoelement.
+  // Ohne Strippen der FontAwesome-Klassen erscheint das Vorlage-Icon
+  // (z.B. Bookmark) zusätzlich per ::before-Pseudoelement.
   const stripFa = (el) => {
     if (!el.classList) return;
     Array.from(el.classList)
@@ -208,8 +226,6 @@ function _adrInjectControlButton(root) {
   stripFa(outer);
   outer.querySelectorAll("*").forEach(stripFa);
 
-  // 9) Fremd-Identität (data-control/-action/-tool) von ALLEN Elementen des
-  //    Klons entfernen …
   const stripIdentity = (el) => {
     if (!el.dataset) return;
     delete el.dataset.control;
@@ -219,10 +235,9 @@ function _adrInjectControlButton(root) {
   stripIdentity(outer);
   outer.querySelectorAll("*").forEach(stripIdentity);
 
-  // 10) … und ausschließlich auf dem inneren Button die ADR-Identität setzen.
+  // ADR-Identität ausschließlich auf dem inneren Button.
   inner.dataset.control = ADR_CONTROL_KEY;
 
-  // 11) Tooltip/ARIA auf Wrapper und Button setzen, altes title-Attribut weg.
   const titleStr = game.i18n.localize("argas-dice-roller.controlTitle");
   for (const el of (outer === inner ? [outer] : [outer, inner])) {
     el.setAttribute("aria-label", titleStr);
@@ -230,23 +245,21 @@ function _adrInjectControlButton(root) {
     el.removeAttribute("title");
   }
 
-  // 12) ADR-eigenes Icon einsetzen.
-  const newIcon = document.createElement("i");
-  newIcon.className = "fas fa-dice-d20";
+  // Icon als CSS-Maske (.adr-control-icon, assets/icons/d20.svg), damit die
+  // Farbe per CSS gesetzt werden kann.
+  const newIcon = document.createElement("span");
+  newIcon.className = "adr-control-icon";
   newIcon.setAttribute("aria-hidden", "true");
   inner.appendChild(newIcon);
 
-  // 13) CSS-Flex-Reihenfolge: maximaler order-Wert schiebt den Eintrag im
-  //     Flex-Layout der Leiste ganz nach unten (harmlos, falls kein Flex).
+  // order schiebt den Eintrag im Flex-Layout ganz nach unten (harmlos ohne Flex).
   outer.style.setProperty("order", "9999", "important");
 
-  // 14) Als eigenständigen Eintrag an die echte Leiste anhängen.
   container.appendChild(outer);
   return outer;
 }
 
-// Delegierter Klick-Handler (Capture-Phase, einmalig registriert): fängt
-// Klicks auf den injizierten Button ab und schaltet das Würfelfenster.
+// Delegierter Klick-Handler (Capture-Phase) für den injizierten Button.
 document.addEventListener("click", (ev) => {
   const btn = ev.target?.closest?.(`[data-control="${ADR_CONTROL_KEY}"]`);
   if (!btn) return;
@@ -268,10 +281,8 @@ Hooks.once("ready", () => {
     const btn = ev.target.closest("[data-action='open-request-roll']");
     if (!btn) return;
 
-    // Würfelfenster schließen
     if (globalDiceForm?.rendered) globalDiceForm.close();
 
-    // RequestRollForm öffnen (Singleton)
     if (!globalRequestRollForm) globalRequestRollForm = new RequestRollForm();
     if (globalRequestRollForm.rendered) {
       globalRequestRollForm.bringToFront();
@@ -289,7 +300,6 @@ Hooks.once("ready", () => {
     const message = game.messages.get(messageId);
     if (!message) return;
 
-    // W6 würfeln
     const roll = new Roll("1d6");
     await roll.evaluate();
 
@@ -318,12 +328,9 @@ Hooks.once("ready", () => {
       roll._total = sum;
     }
 
-    // Dice So Nice 3D-Animation
-    if (game.dice3d) {
-      await game.dice3d.showForRoll(roll, game.user, true);
-    }
+    await _adrShowRoll3d(roll, message);
 
-    // Flags setzen → löst renderChatMessageHTML erneut aus
+    // Flag-Update löst renderChatMessageHTML erneut aus.
     await message.update({
       [`flags.${ADR.ID}.fumbleCheckResult`]: roll.total === 1,
       [`flags.${ADR.ID}.fumbleCheckDie`]: roll.total,
@@ -347,15 +354,13 @@ Hooks.once("ready", () => {
       return;
     }
 
-    // Subject + Berechtigungs-Check
     const subject = freeRollSubject(message);
     if (!subject) return;
-    if (!subjectCanClick(subject)) {
+    if (!subjectCanClick(subject, message)) {
       ui.notifications.warn(game.i18n.localize(`${ADR.ID}.requestRoll.chatNoPermission`));
       return;
     }
 
-    // Bennies prüfen
     if (subjectBennies(subject) <= 0) {
       ui.notifications.warn(game.i18n.localize(
         subject.forNPC ? `${ADR.ID}.requestRoll.warn.noGMBennies`
@@ -364,7 +369,7 @@ Hooks.once("ready", () => {
       return;
     }
 
-    // Benny abziehen (SWADE-Animation + Counter-Update)
+    // Abzug vor dem Wurf; jeder spätere Abbruchpfad muss subjectRefundBenny(subject) aufrufen.
     const spent = await subjectSpendBenny(subject);
     if (!spent) {
       ui.notifications.warn(game.i18n.localize(
@@ -374,29 +379,28 @@ Hooks.once("ready", () => {
       return;
     }
 
-    // Neu würfeln (gleiche Parameter wie Ursprungswurf)
     let mainRoll, wildRoll, sumMod, type, hasWildDie, isExploding, pool;
     try {
       ({ mainRoll, wildRoll, sumMod, type, hasWildDie, isExploding, pool } = await _adrFreshFreeRoll(message));
     } catch (err) {
       console.error(`${ADR.ID} | Benny-Reroll (freier Wurf) Wurf-Fehler:`, err);
+      await subjectRefundBenny(subject);
       return;
     }
-    if (!mainRoll) return;
+    if (!mainRoll) {
+      await subjectRefundBenny(subject);
+      return;
+    }
 
-    // Patzer-Mechanik-Schalter für die Anzeige-Datenextraktion (Highlights).
-    // Wird auch unten für den Tweaks-Hook ausgewertet.
     let fumbleMechanic = false;
     try { fumbleMechanic = !!game.settings.get(ADR.ID, "highlightNaturalOnes"); } catch (e) { /* */ }
 
-    // Multi-Pool: Tweaks-Hook + dice[0]-basierte Total-Neuberechnung
-    // ÜBERSPRINGEN (Spec — der Tweaks-Dialog ist auf Mehrkategorien-Pools nicht
-    // ausgelegt, und die dice[0]-Total-Logik würde nur den ersten Pool-Eintrag
-    // berücksichtigen). DSN-Animation läuft trotzdem.
+    // Multi-Pool: Tweaks-Hook und dice[0]-Total-Neuberechnung überspringen —
+    // der Tweaks-Dialog kennt keine Mehrkategorien-Pools, und die dice[0]-Logik
+    // sähe nur den ersten Pool-Eintrag.
     const isMultiReroll = Array.isArray(pool) && pool.length > 0;
 
     if (!isMultiReroll) {
-      // Hook für Tweaks-Integration feuern (rollKind: "free", isBennyReroll: true)
       const combinedDice = [mainRoll.dice[0]];
       if (wildRoll?.dice?.length) combinedDice.push(wildRoll.dice[0]);
       const combinedRoll = {
@@ -422,9 +426,12 @@ Hooks.once("ready", () => {
         fumbleMechanic,
       };
       const finalRoll = await _fireTraitRollHook(hookData);
-      if (finalRoll === false) return;  // Hook hat abgebrochen
+      if (finalRoll === false) {
+        await subjectRefundBenny(subject);
+        return;
+      }
 
-      // Totals neu berechnen (Hook könnte Würfel-Werte manipuliert haben)
+      // Totals neu berechnen — der Hook kann Würfelwerte verändert haben.
       if (mainRoll?.dice?.length) {
         const sum = mainRoll.dice[0].results.reduce((a, r) => a + (r.result || 0), 0);
         mainRoll._total = sum + sumMod;
@@ -435,26 +442,17 @@ Hooks.once("ready", () => {
       }
     }
 
-    // DSN-Animation für den Reroll-Wurf (zeigt finale Werte nach Hook).
-    // Roll-Sound manuell triggern — Foundry spielt den Würfelsound nur
-    // bei ChatMessage.create(), wir machen aber update(), daher fehlt
-    // er sonst beim Benny-Reroll.
-    try { foundry.audio.AudioHelper.play({ src: CONFIG.sounds.dice }, true); } catch (e) { /* */ }
-    if (game.dice3d) {
-      try { await game.dice3d.showForRoll(mainRoll, game.user, true); } catch (e) { /* */ }
-      if (wildRoll) {
-        try { await game.dice3d.showForRoll(wildRoll, game.user, true); } catch (e) { /* */ }
-      }
-    }
+    // Würfelsound manuell: Foundry spielt ihn nur bei ChatMessage.create(), hier
+    // erfolgt update(). Bei verdeckten Würfen nur lokal, sonst verrät er den Wurf.
+    try { foundry.audio.AudioHelper.play({ src: CONFIG.sounds.dice }, !_adrIsHiddenMessage(message)); } catch (e) { /* */ }
+    await _adrShowRoll3d(mainRoll, message);
+    if (wildRoll) await _adrShowRoll3d(wildRoll, message);
 
-    // Anzeigedaten extrahieren (pool durchreichen für Multi-Kategorisierung)
     const newData = _adrExtractFreeRollData(mainRoll, wildRoll, fumbleMechanic, pool);
 
-    // Schutz-/Overwrite-Logik anwenden + Message updaten. Foundry merget
-    // Flag-Sub-Objekte rekursiv, deshalb müssen Flags, die wir aus der
-    // DB entfernen wollen, explizit gelöscht werden (siehe
-    // _adrWriteFlags) — sonst bleibt z. B. ein altes
-    // `lastRerollFumbleOverwrite=true` aus einem früheren Reroll hängen.
+    // Foundry merget Flag-Objekte rekursiv: zu entfernende Flags müssen explizit
+    // gelöscht werden (_adrWriteFlags), sonst bleibt z. B. ein altes
+    // `lastRerollFumbleOverwrite=true` hängen.
     const newFlags = foundry.utils.deepClone(message.flags[ADR.ID]);
     const isWildcardSpeaker = !!newFlags.isWildcard;
     const removals = _adrApplyBennyRerollFree(newFlags, newData, isWildcardSpeaker);
@@ -462,9 +460,8 @@ Hooks.once("ready", () => {
   });
 
   // ── Discarded-Patzer-Check im freien Wurf (GM-Button) ──
-  // Prüft den verworfenen Statisten-Wurf nachträglich auf Patzer-Bestätigung.
-  // Greift, wenn der alte Wurf bei einem Benny-Reroll mit einer einzelnen 1
-  // geschützt wurde und der GM den Status doch noch klären will.
+  // Nachträglicher Patzer-Check des verworfenen Wurfs, wenn dieser beim
+  // Benny-Reroll mit einer einzelnen 1 geschützt wurde.
   document.body.addEventListener("click", async (ev) => {
     const btn = ev.target.closest("[data-action='adr-fumble-check-discarded-free']");
     if (!btn || !game.user.isGM) return;
@@ -477,11 +474,9 @@ Hooks.once("ready", () => {
     if (!Array.isArray(flags?.previousRolls) || flags.previousRolls.length === 0) return;
     const lastIdx = flags.previousRolls.length - 1;
 
-    // W6 würfeln
     const roll = new Roll("1d6");
     await roll.evaluate();
 
-    // Hook für Tweaks-Integration feuern (gleiches Pattern wie adr-fumble-check-main)
     const speakerAlias = message.speaker?.alias || flags.actorName || "";
     const hookData = {
       roll,
@@ -498,20 +493,16 @@ Hooks.once("ready", () => {
       fumbleMechanic: false,
     };
     const finalRoll = await _fireTraitRollHook(hookData);
-    if (finalRoll === false) return;  // Hook hat abgebrochen
+    if (finalRoll === false) return;
 
-    // Total neu berechnen (Tweaks könnte den Würfel-Wert manipuliert haben)
+    // Total neu berechnen — Tweaks kann den Würfelwert verändert haben.
     if (roll?.dice?.length) {
       const sum = roll.dice[0].results.reduce((a, r) => a + (r.result || 0), 0);
       roll._total = sum;
     }
 
-    // Dice So Nice 3D-Animation
-    if (game.dice3d) {
-      await game.dice3d.showForRoll(roll, game.user, true);
-    }
+    await _adrShowRoll3d(roll, message);
 
-    // Letzten verworfenen Eintrag updaten → renderChatMessageHTML zeigt das Ergebnis
     const newFlags = foundry.utils.deepClone(flags);
     newFlags.previousRolls[lastIdx].fumbleCheckResult = roll.total === 1;
     newFlags.previousRolls[lastIdx].fumbleCheckDie = roll.total;
@@ -519,7 +510,6 @@ Hooks.once("ready", () => {
   });
 
   // ── Initial-Wurf: GM nimmt die 1 ohne Patzer-Check an ──
-  // Setzt nur das Akzeptiert-Flag; die Render-Logik blendet Buttons aus.
   document.body.addEventListener("click", async (ev) => {
     const btn = ev.target.closest("[data-action='adr-fumble-accept-main']");
     if (!btn || !game.user.isGM) return;
@@ -532,11 +522,8 @@ Hooks.once("ready", () => {
   });
 
   // ── Pending-Reroll: GM nimmt das Reroll-Ergebnis an (kein Patzer-Check) ──
-  // Der neue Wurf war eine 1, ist aber nicht zwangsläufig ein Patzer.
-  // „Annehmen" lässt die 1 als Reroll-Ergebnis stehen, der Benny-Schutz
-  // greift, und das alte Ergebnis bleibt sichtbar — analog dem klassischen
-  // Schutz-Pfad. Der Discarded wird mit `fumbleCheckSkipped` markiert,
-  // damit der „Allerdings war eine 1"-Zusatz und der Check-Button entfallen.
+  // Der Reroll war eine 1, aber kein bestätigter Patzer: Benny-Schutz greift,
+  // das alte Ergebnis bleibt geltend.
   document.body.addEventListener("click", async (ev) => {
     const btn = ev.target.closest("[data-action='adr-fumble-pending-accept-free']");
     if (!btn || !game.user.isGM) return;
@@ -550,12 +537,9 @@ Hooks.once("ready", () => {
     if (!Array.isArray(flags.previousRolls) || flags.previousRolls.length === 0) return;
 
     const newFlags = foundry.utils.deepClone(flags);
-    // Im invertierten Pending-Datenmodell ist der alte (gute) Wurf bereits
-    // mainResult, der Reroll-1 liegt im letzten previousRolls-Eintrag.
-    // „Besseres Ergebnis behalten" heißt deshalb: kein Swap nötig, nur den
-    // verworfenen Reroll-1 mit fumbleCheckSkipped markieren — das unterdrückt
-    // im Schutz-Hint den „Allerdings war eine 1"-Zusatz und den nachträglichen
-    // Discarded-Check-Button.
+    // Pending-Datenmodell: der alte Wurf ist bereits mainResult, die Reroll-1
+    // liegt im letzten previousRolls-Eintrag — kein Swap nötig. fumbleCheckSkipped
+    // unterdrückt im Schutz-Hint den „Allerdings war eine 1"-Zusatz und den Check-Button.
     const lastIdx = newFlags.previousRolls.length - 1;
     newFlags.previousRolls[lastIdx].fumbleCheckSkipped = true;
     newFlags.lastRerollProtected = true;
@@ -581,7 +565,6 @@ Hooks.once("ready", () => {
     if (!flags?.pendingRerollFumbleDecision) return;
     if (!Array.isArray(flags.previousRolls) || flags.previousRolls.length === 0) return;
 
-    // W6 würfeln + Tweaks-Hook (selber Pfad wie adr-fumble-check-main)
     const roll = new Roll("1d6");
     await roll.evaluate();
 
@@ -608,9 +591,7 @@ Hooks.once("ready", () => {
       roll._total = sum;
     }
 
-    if (game.dice3d) {
-      try { await game.dice3d.showForRoll(roll, game.user, true); } catch (e) { /* */ }
-    }
+    await _adrShowRoll3d(roll, message);
 
     const dieValue = roll.total;
     const isFumble = dieValue === 1;
@@ -618,19 +599,15 @@ Hooks.once("ready", () => {
     const newFlags = foundry.utils.deepClone(flags);
 
     if (isFumble) {
-      // Patzer bestätigt: der alte (gute) Wurf wandert in previousRolls, der
-      // Reroll-1 wird zum geltenden mainResult mit Patzer-Vorrang. Im neuen
-      // Pending-Datenmodell ist die 1 noch im letzten previousRolls-Eintrag;
-      // _adrPendingDecisionSwap tauscht sie mit dem aktuellen mainResult.
+      // Patzer bestätigt: die Reroll-1 (noch im letzten previousRolls-Eintrag)
+      // wird per Swap zum geltenden mainResult mit Patzer-Vorrang.
       _adrPendingDecisionSwap(newFlags);
       newFlags.lastRerollFumbleOverwrite = true;
       newFlags.fumbleCheckResult = true;
       newFlags.fumbleCheckDie = dieValue;
     } else {
-      // Kein Patzer: alter Wurf bleibt geltend (= mainResult bleibt unverändert),
-      // verworfener Reroll-1 im letzten previousRolls-Eintrag wird mit Check-
-      // Ergebnis markiert (Schutz-Hint zeigt damit „Allerdings war eine 1" +
-      // „zusätzliche Prüfung ergab: kein kritischer Fehlschlag").
+      // Kein Patzer: mainResult bleibt, die verworfene Reroll-1 erhält das
+      // Check-Ergebnis für den Schutz-Hint.
       const lastIdx = newFlags.previousRolls.length - 1;
       newFlags.previousRolls[lastIdx].fumbleCheckResult = false;
       newFlags.previousRolls[lastIdx].fumbleCheckDie = dieValue;
@@ -642,8 +619,7 @@ Hooks.once("ready", () => {
   });
 
   // ── Klick auf Akteur-Bild im freien Wurf: Token zentrieren + auswählen ──
-  // Kein Sheet öffnen — analog zum Verhalten in der Probenanforderung.
-  // Funktioniert nur, wenn ein Token in der aktuellen Szene zum Speaker existiert.
+  // Bewusst kein Sheet öffnen (wie in der Probenanforderung).
   document.body.addEventListener("click", async (ev) => {
     const img = ev.target.closest(".adr-actor-img");
     if (!img) return;
@@ -669,7 +645,6 @@ Hooks.once("ready", () => {
       token.control({ releaseOthers: true });
       await canvas.animatePan({ x: token.center.x, y: token.center.y, duration: 250 });
     }
-    // Kein Token in aktueller Szene → still bleiben (keine Sheet-Öffnung).
   });
 });
 
@@ -678,14 +653,11 @@ Hooks.once("ready", () => {
 /* ================================================================ */
 
 /*
- * Der ADR-Toggle (Privater SL-Wurf / Blindwurf / Eigenwurf) ist reiner
- * Fenster-Zustand in `DiceForm.hiddenType` — gesetzt vom Klick im
- * Würfelfenster, beim Öffnen über _resetVolatileSettings() auf
- * "öffentlich" zurückgesetzt. ADR liest und schreibt bewusst KEIN
- * Foundry-Würfelmodus-Setting: `core.rollMode` ist seit v14 zugunsten
- * von `core.messageMode` deprecatet, die Kompatibilität fällt mit v16
- * weg. Eine Sync mit dem nativen Chat-Selektor findet daher nicht
- * statt; den verdeckten Wurf setzt _rollDie direkt über whisper/blind.
+ * Der Toggle (SL-/Blind-/Eigenwurf) ist reiner Fenster-Zustand in
+ * `DiceForm.hiddenType`. Bewusst KEIN Foundry-Würfelmodus-Setting:
+ * `core.rollMode` ist seit v14 zugunsten von `core.messageMode` deprecatet
+ * (Wegfall mit v16). Keine Sync mit dem Chat-Selektor; _rollDie setzt
+ * whisper/blind direkt.
  */
 
 /* ================================================================ */
@@ -693,12 +665,8 @@ Hooks.once("ready", () => {
 /* ================================================================ */
 
 /**
- * Maximaldefensives Verstecken einer Chat-LI.
- * Gleiche Behandlung für selfRoll / gmRoll / blindRoll-Nachrichten,
- * die ungewollt auf einem Client sichtbar werden würden.
- * Setzt mehrere CSS-Werte mit !important, plus hidden-Attribut und
- * leert den Inhalt — falls ein anderes Modul display:none überschreibt,
- * ist immer noch nichts zu sehen.
+ * Defensives Verstecken einer Chat-LI: mehrere !important-Werte plus geleerter
+ * Inhalt, damit auch bei fremdem Überschreiben von display:none nichts zu sehen ist.
  */
 function _adrHideMessage(li) {
   if (!li) return;
@@ -717,20 +685,11 @@ function _adrHideMessage(li) {
 
 /* ---------------------------------------------------------------- */
 /*  Multi-Pool-Render-Helper (Mehrfach-Würfel-Auswahl per Strg+Klick) */
-/*  Werden vom Render-Hook UND von _adrInjectFreeRollDiscardedHistory */
-/*  genutzt — daher als top-level Funktionen.                         */
 /* ---------------------------------------------------------------- */
 
 /**
- * Baut den Display-Text für die Hauptzeile eines Multi-Pool-Wurfs.
- *
- * Regeln (per Spec):
- *   - Mit Wild Die ODER ≥ 4 Kategorien → "div. Würfel" (lokalisiert,
- *     i18n-Key: chat.multiDiceMixed).
- *   - Sonst 1–3 Kategorien → "2x W4 (+) 3x W20 (+) 1x W100"
- *     (Plus-Trenner aus i18n-Key chat.multiDicePlus, "W" bei deutsch,
- *     "d" bei englisch).
- *   - `ex`-Superscript bei mainExploding=true angehängt.
+ * Display-Text der Hauptzeile eines Multi-Pool-Wurfs: mit Wild Die oder
+ * ≥ 4 Kategorien „div. Würfel", sonst „2x W4 + 3x W20".
  */
 function _adrBuildMultiPoolDisplayHTML(pool, hasWild, exploding) {
   const useDiv = hasWild || pool.length >= 4;
@@ -747,11 +706,7 @@ function _adrBuildMultiPoolDisplayHTML(pool, hasWild, exploding) {
   return parts.join(` ${plus} `) + exSup;
 }
 
-/**
- * Baut die Detail-Anzeige (Toggle-Inhalt) für einen Multi-Pool-Wurf.
- * Pro Kategorie eine Zeile mit Label „Nx Wn:" + Einzelwerte (min/max-
- * gefärbt). Optional Extras-Zeile mit (WD: …) und (Mod. ±N).
- */
+/** Detail-Anzeige (Toggle-Inhalt) eines Multi-Pool-Wurfs: eine Zeile je Kategorie. */
 function _adrBuildMultiPoolDetailsHTML(multiPoolResults, wildResult, wildIndRes, appliedMod) {
   const isGerman = String(game.i18n.lang || "").startsWith("de");
   let html = "";
@@ -766,7 +721,6 @@ function _adrBuildMultiPoolDetailsHTML(multiPoolResults, wildResult, wildIndRes,
       + valuesHTML
       + `</div>`;
   }
-  // Extras-Zeile: Wild Die + Modifikator
   const extras = [];
   if (wildResult != null && Array.isArray(wildIndRes) && wildIndRes.length) {
     const wdLabel = game.i18n.localize(`${ADR.ID}.legend.wildDieChat`);
@@ -789,16 +743,46 @@ function _adrBuildMultiPoolDetailsHTML(multiPoolResults, wildResult, wildIndRes,
   return html;
 }
 
+/* ================================================================ */
+/*  Kompakte Zeitangabe in ADR-Chatkarten                            */
+/* ================================================================ */
+
+/**
+ * „vor 5m 32s" statt Foundrys „vor 5 Min., 32 Sek." — die lange Form
+ * verdrängt das Kopfzeilen-Label in eine zweite, unsichtbare Zeile.
+ * Höchstens zwei Einheiten, wie bei Foundry.
+ */
+function adrCompactTimeSince(timestamp) {
+  let seconds = Math.max(0, Math.floor((Date.now() - Number(timestamp)) / 1000));
+  const units = [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]];
+  const parts = [];
+  for (const [label, size] of units) {
+    const n = Math.floor(seconds / size);
+    if (n > 0 || (label === "s" && parts.length === 0)) {
+      parts.push(`${n}${label}`);
+      seconds -= n * size;
+    }
+    if (parts.length === 2) break;
+  }
+  const since = parts.join(" ");
+  return game.i18n.has("TIME.Since") ? game.i18n.format("TIME.Since", { since }) : `${since} ago`;
+}
+
+function adrApplyCompactTimestamps(root = document) {
+  for (const li of root.querySelectorAll(".chat-message.adr-chat[data-message-id]")) {
+    const message = game.messages.get(li.dataset.messageId);
+    const stamp = li.querySelector("time.message-timestamp");
+    if (message?.timestamp && stamp) stamp.textContent = adrCompactTimeSince(message.timestamp);
+  }
+}
+
 Hooks.on("renderChatMessageHTML", (message, html) => {
-  // v14: html ist ein HTMLElement
   const li = html.closest("li.chat-message") ?? html;
 
-  // ── Hilfsfunktion: H4-Titel im Header setzen oder erzeugen ──
   function _setHeaderLabel(container, label) {
     const header = container.querySelector(".message-header");
     if (!header) return;
 
-    // Eigenes Label-Element erzeugen (oder aktualisieren)
     let adrLabel = header.querySelector(".adr-header-label");
     if (!adrLabel) {
       adrLabel = document.createElement("span");
@@ -806,8 +790,9 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
       header.prepend(adrLabel);
     }
     adrLabel.textContent = label;
+    const stamp = header.querySelector("time.message-timestamp");
+    if (stamp && message.timestamp) stamp.textContent = adrCompactTimeSince(message.timestamp);
 
-    // System-h4 verstecken
     const h4 = header.querySelector("h4");
     if (h4) h4.style.setProperty("display", "none", "important");
   }
@@ -816,16 +801,13 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   if (message.getFlag(ADR.ID, "fate")) {
     li.classList.add("adr-chat", "adr-fate");
 
-    const modulePath = game.modules.get(ADR.ID)?.path || `modules/${ADR.ID}`;
-    const bgUrl = `${modulePath}/assets/layout/background_finger.webp`;
+    const bgUrl = `modules/${ADR.ID}/assets/layout/background_finger.webp`;
 
-    // Host vorbereiten
     li.style.setProperty("position", "relative", "important");
     li.style.setProperty("background", "transparent", "important");
     li.style.setProperty("min-height", "260px", "important");
     li.style.setProperty("aspect-ratio", "1 / 1", "important");
 
-    // vorhandenes Overlay ersetzen
     li.querySelector(".adr-fate-bg")?.remove();
     const layer = document.createElement("div");
     layer.className = "adr-fate-bg";
@@ -839,10 +821,8 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     layer.style.backgroundSize = "contain";
     li.prepend(layer);
 
-    // Header-Label setzen (wie bei normalen Würfen)
     _setHeaderLabel(li, game.i18n.localize(`${ADR.ID}.chat.fateTitle`));
 
-    // Kinder transparent + über das Overlay legen
     li.querySelectorAll(".message-content, .dice-result, .chat-card, .card-content, .message-header")
       .forEach(el => {
         el.style.setProperty("background", "transparent", "important");
@@ -857,14 +837,10 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   // ── Nur ADR-Nachrichten weiter verarbeiten ──
   if (!message.flags?.["argas-dice-roller"]?.mainFormula) return;
 
-  // ── Privater Wurf (selfRoll): Nur der Würfelnde sieht überhaupt etwas. ──
-  // Foundry zeigt geflüsterte Nachrichten standardmäßig auch an SLs (und je nach
-  // Setup/Modul-Konfiguration an weitere User). Bei einem privaten Wurf soll
-  // wirklich NIEMAND außer dem Würfelnden eine Nachricht sehen — daher zusätzlich
-  // zur korrekten Whisper-Liste hier defensiv mehrfach absichern.
-  // Fallback-Erkennung: Whisper geht nur an einen einzigen User, der zugleich
-  // der Autor ist (klassische selfRoll-Signatur), falls das Flag aus irgendeinem
-  // Grund nicht gesetzt sein sollte (alte Nachrichten o.ä.).
+  // ── Privater Wurf (selfRoll): nur der Würfelnde sieht etwas. ──
+  // Foundry zeigt Whisper standardmäßig auch SLs — daher zusätzlich zur
+  // Whisper-Liste hier verstecken. Heuristik (Whisper nur an den Autor) als
+  // Fallback für Nachrichten ohne Flag.
   const _whisperList = message.whisper ?? [];
   const _isSelfRollFlag = message.getFlag(ADR.ID, "isSelfRoll") === true;
   const _looksLikeSelfRoll = _whisperList.length === 1 && _whisperList[0] === message.author?.id;
@@ -876,11 +852,9 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     }
   }
 
-  // ── Privater SL-Wurf / Verdeckter SL-Wurf: nur SLs (und der Autor) dürfen
-  //    überhaupt etwas sehen. Wenn ein Nicht-SL aus irgendeinem Grund die
-  //    Nachricht in seinem Chat hat, hier komplett verstecken.
-  //    Erkennung: hideRecipients-Flag (gesetzt für GM_ROLL und BLIND_ROLL),
-  //    plus Heuristik (Whisper geht ausschließlich an SL-User).
+  // ── SL-/Blindwurf: nur SLs und der Autor sehen etwas. ──
+  // Erkennung: hideRecipients-Flag (GM_ROLL, BLIND_ROLL) plus Heuristik
+  // (Whisper ausschließlich an SL-User).
   const _hideRecipientsFlag = message.getFlag(ADR.ID, "hideRecipients") === true;
   const _looksLikeGMOnlyWhisper = _whisperList.length > 0
     && _whisperList.every(id => game.users.get(id)?.isGM);
@@ -890,21 +864,15 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     return;
   }
 
-  // ── Sprachmix-Schutz: Marker, die der Würfler-Client gesetzt hat,
-  //    werden hier in der Interface-Sprache des Empfängers gefüllt.
-  //    `data-adr-i18n="…"` → innerHTML = lokalisierter Key
-  //      (innerHTML, weil i18n-Strings HTML-Tags enthalten dürfen, z.B. <i>(klick)</i>)
-  //    `data-adr-hidden-key="gmRoll|blindRoll|selfRoll"` → innerHTML = buildHiddenInfoHTML(key)
+  // ── Re-Lokalisierung: Marker des Würfler-Clients in der Sprache des
+  //    Betrachters füllen (innerHTML, weil i18n-Strings HTML enthalten dürfen).
   html.querySelectorAll("[data-adr-i18n]").forEach(el => {
     el.innerHTML = game.i18n.localize(el.dataset.adrI18n);
   });
   html.querySelectorAll("[data-adr-hidden-key]").forEach(el => {
     let key = el.dataset.adrHiddenKey;
-    // Spezialfall: ein Spieler hat einen Privaten SL-Wurf (gmRoll) gemacht
-    // und der GM sieht die Nachricht jetzt. Der gmRoll-Text ist aus
-    // Sicht des Würflers formuliert ("…und für Dich") und klingt für den
-    // GM als Empfänger schief. In dem Fall den GM-spezifischen Schlüssel
-    // einsetzen, damit die zweite Zeile lautet "und den Würfelnden".
+    // gmRoll eines Spielers aus GM-Sicht: der Text ist aus Würfler-Sicht
+    // formuliert ("…und für Dich"), daher GM-spezifischer Schlüssel.
     if (key === "gmRoll" && game.user?.isGM && message.author && !message.author.isGM) {
       key = "gmRollViewedByGM";
     }
@@ -917,10 +885,9 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
       const details = this.nextElementSibling;
       if (details?.classList.contains("adr-individual-details")) {
         details.classList.toggle("adr-individual-hidden");
-        // Beim Aufklappen: Chat-Log scrollen damit alles sichtbar ist
+        // Beim Aufklappen Chat-Log nachscrollen, damit alles sichtbar ist.
         if (!details.classList.contains("adr-individual-hidden")) {
-          // Reflow erzwingen, dann scrollen
-          void details.offsetHeight;
+          void details.offsetHeight;   // Reflow erzwingen
           setTimeout(() => {
             const li = this.closest("li.chat-message");
             if (li) {
@@ -941,9 +908,17 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   });
 
   // ── Zweizeiliger Akteurname ──
+  // Der Hook feuert vor dem Einhängen ins Dokument (offsetHeight = 0), daher
+  // Messung auf den nächsten Frame verschieben.
   const nameBox = html.querySelector(".adr-actor-name");
   if (nameBox) {
-    html.classList.add(nameBox.offsetHeight > 40 ? "two-line" : "one-line");
+    html.classList.add("one-line");
+    requestAnimationFrame(() => {
+      if (nameBox.isConnected && nameBox.offsetHeight > 40) {
+        html.classList.remove("one-line");
+        html.classList.add("two-line");
+      }
+    });
   }
 
   // ── Empfängerzeile ausblenden ──
@@ -963,11 +938,13 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     if (message.getFlag(ADR.ID, "fate")) li.classList.add("adr-fate");
     html.querySelectorAll(".flavor-text").forEach(el => el.remove());
 
-    const actorName = message.getFlag(ADR.ID, "actorName") || "Unbekannt";
-    const modulePath = game.modules.get(ADR.ID)?.path || `modules/${ADR.ID}`;
-    const defaultSrc = `${modulePath}/assets/layout/default_token.webp`;
+    const actorName = message.getFlag(ADR.ID, "actorName")
+      || game.i18n.localize(`${ADR.ID}.chat.unknownActor`);
+    const defaultSrc = `modules/${ADR.ID}/assets/layout/default_token.webp`;
     const flagSrc = message.getFlag(ADR.ID, "actorImg") || "";
-    const portraitSrc = flagSrc || defaultSrc;
+    // Akteurname/Bildpfad sind Nutzereingaben — vor dem Einfügen escapen.
+    const esc = foundry.utils.escapeHTML;
+    const portraitSrc = esc(flagSrc || defaultSrc);
 
     _setHeaderLabel(li, game.i18n.localize(`${ADR.ID}.legend.freeRollLabel`));
 
@@ -976,7 +953,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
 
     const msgContent = html.querySelector(".message-content");
     if (msgContent) {
-      msgContent.innerHTML = `<div class="adr-actor-name"><span class="adr-actor-name-text">${actorName}</span></div><div class="adr-result-container"><div class="adr-dice-value">???</div><div class="adr-dice-content"></div></div>`;
+      msgContent.innerHTML = `<div class="adr-actor-name"><span class="adr-actor-name-text">${esc(actorName)}</span></div><div class="adr-result-container"><div class="adr-dice-value">???</div><div class="adr-dice-content"></div></div>`;
     }
 
     let hiddenInfoKey;
@@ -1008,7 +985,6 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   html.querySelectorAll(".dice-total").forEach(el => el.classList.remove("dice-total"));
   html.querySelectorAll(".dice-result").forEach(el => el.classList.remove("dice-result"));
 
-  // .adr-chat Wrapper entfernen (Kinder nach oben heben)
   const adrChatWrap = html.querySelector(".message-content > .adr-chat");
   if (adrChatWrap) {
     const parent = adrChatWrap.parentNode;
@@ -1020,9 +996,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   li.classList.remove("with-wild", "no-wild");
   if (message.getFlag(ADR.ID, "fate")) li.classList.add("adr-fate");
 
-  // Theme aus dem "chatDesign"-Dropdown: "modern" → SciFi-Optik,
-  // "fantasy" → klassische Optik. ("standard" erreicht diesen Hook
-  // gar nicht erst — solche Würfe werden ohne ADR-Render erzeugt.)
+  // "standard" erreicht diesen Hook nicht — solche Würfe entstehen ohne ADR-Render.
   const scifi = game.settings.get(ADR.ID, "chatDesign") === "modern";
   if (scifi) li.classList.add("scifi");
 
@@ -1030,40 +1004,40 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
 
   _setHeaderLabel(li, game.i18n.localize(`${ADR.ID}.legend.freeRollLabel`));
 
+  const modulePath = `modules/${ADR.ID}`;
   const flagSrc = message.getFlag(ADR.ID, "actorImg") || "";
-  const modulePath = game.modules.get(ADR.ID)?.path || `modules/${ADR.ID}`;
   const defaultSrc = `${modulePath}/assets/layout/default_token.webp`;
-  const portraitSrc = flagSrc || defaultSrc;
+  const portraitSrc = foundry.utils.escapeHTML(flagSrc || defaultSrc);
   if (portraitSrc) {
     li.querySelector(".message-header")?.insertAdjacentHTML("afterend",
       `<img class="adr-actor-img" src="${portraitSrc}" alt="Portrait">`);
   }
 
-  const actorName = message.getFlag(ADR.ID, "actorName") || "Unbekannt";
+  const actorName = message.getFlag(ADR.ID, "actorName")
+    || game.i18n.localize(`${ADR.ID}.chat.unknownActor`);
   li.querySelector(".adr-actor-name")?.remove();
   li.querySelector(".adr-body")?.insertAdjacentHTML("beforebegin",
-    `<div class="adr-actor-name"><span class="adr-actor-name-text">${actorName}</span></div>`);
+    `<div class="adr-actor-name"><span class="adr-actor-name-text">${foundry.utils.escapeHTML(actorName)}</span></div>`);
 
   const rawFormula = message.getFlag(ADR.ID, "mainFormula") || "";
   const clean = rawFormula.replace(/\s+/g, "");
 
   // ── Multi-Pool-Erkennung ──
-  // Eine Multi-Pool-Nachricht hat ein Array-Flag `multiPool`. In diesem Fall
-  // wird die normale parseDice/buildCell-Logik (die nur eine einzelne Würfel-
-  // Formel kennt) übersprungen und durch einen eigenen Render-Pfad ersetzt.
-  // `mainFormula` ist in solchen Nachrichten als Marker auf "_multi_pool"
-  // gesetzt (für die ADR-Erkennung weiter oben), wird hier aber nicht geparst.
+  // Multi-Pool umgeht parseDice/buildCell (nur für Einzelformeln); `mainFormula`
+  // ist dort nur der Marker "_multi_pool" für die ADR-Erkennung oben.
   const multiPool = message.getFlag(ADR.ID, "multiPool");
   const isMulti = Array.isArray(multiPool) && multiPool.length > 0;
 
   function parseDice(formula) {
-    const m = formula.match(/^(?:([0-9]+))?(dc|d[0-9]+)(?:[x!]+)?([+\-][0-9]+)?/) || [];
+    // Suffixe kh/kl (Höchster/Niedrigster), b1/p2 (Cthulhu) und x/! (Explodieren)
+    // werden für die Anzeige überlesen.
+    const m = formula.match(/^(?:([0-9]+))?(dc|df|d[0-9]+)(?:k[hl])?(?:[bp][12])?(?:[x!]+)?([+\-][0-9]+)?/) || [];
     const cnt = m[1] || "";
     const raw = m[2] || "";
     const mod = m[3] || "";
     const die = raw === "dc"
       ? game.i18n.localize(`${ADR.ID}.legend.coin`)
-      : (game.i18n.lang.startsWith("de") ? raw.replace(/^d/, "W") : raw);
+      : (adrIsFudge(raw) ? adrFudgeChatLabel() : (game.i18n.lang.startsWith("de") ? raw.replace(/^d/, "W") : raw));
     return { cnt, die, mod };
   }
 
@@ -1080,43 +1054,61 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
 
   const buildCell = (cnt, die, mod, value, individualResults = [], highlightSetting = false, criticalHtml = "") => {
     let highlight = false;
-    const isCoin = (die === game.i18n.localize(`${ADR.ID}.legend.coin`)) || (individualResults.length > 0 && individualResults.every(x => x.value === 0 || x.value === 1));
-    if (highlightSetting && !isCoin) {
-      if (individualResults.length === 1 && individualResults[0].value == 1) highlight = true;
-      if (individualResults.length > 1) {
-        const numOnes = individualResults.filter(x => x.value == 1).length;
-        if (numOnes > individualResults.length / 2) highlight = true;
+    // Münz-Erkennung NUR über das Label — eine Werte-Heuristik (alle 0/1) würde
+    // jeden Einzelwürfel mit Ergebnis 1 als Münze einstufen und das Einsen-Highlight unterdrücken.
+    const isCoin = (die === game.i18n.localize(`${ADR.ID}.legend.coin`));
+    // Fudge: keine Einsen-Regel, stattdessen Extremfälle (alle +/alle −) markieren.
+    const isFudgeCell = (die === adrFudgeChatLabel());
+    let fudgeClass = "";
+    if (isFudgeCell && individualResults.length) {
+      if (individualResults.every(x => Number(x.value) === 1)) fudgeClass = " adr-fudge-all-plus";
+      else if (individualResults.every(x => Number(x.value) === -1)) fudgeClass = " adr-fudge-all-minus";
+    }
+    if (highlightSetting && !isCoin && !isFudgeCell) {
+      // Bei „Höchster/Niedrigster" nur die gewerteten Würfel betrachten.
+      const counted = individualResults.filter(x => !x?.discarded);
+      if (counted.length === 1 && counted[0].value == 1) highlight = true;
+      if (counted.length > 1) {
+        const numOnes = counted.filter(x => x.value == 1).length;
+        if (numOnes > counted.length / 2) highlight = true;
       }
     }
     const isWildCell = (die === game.i18n.localize(`${ADR.ID}.legend.wildDieChat`));
     const starFlag = isWildCell
       ? message.getFlag("argas-dice-roller", "wildExploding")
       : message.getFlag("argas-dice-roller", "mainExploding");
-    // Echte Münzzelle (zur CSS-Sonderbehandlung des Vertikal-Abstands)
+    // Keep-Icon nur in der Hauptzelle.
+    const keepMode = isWildCell ? null : adrKeepModifier(message.getFlag(ADR.ID, "keepMode"));
+    let keepHTML = keepMode
+      ? ` <i class="fa-regular ${keepMode === "kh" ? "fa-square-up" : "fa-square-down"} adr-keep-icon" title="${game.i18n.localize(`${ADR.ID}.chat.${keepMode === "kh" ? "keepHighest" : "keepLowest"}`)}"></i>`
+      : "";
+    const cth = isWildCell ? null : message.getFlag(ADR.ID, "cthulhu");
+    const cthMode = adrCthulhuMode(cth?.mode);
+    if (cthMode) {
+      const n = Math.min(2, Math.max(1, Number(cth.extra) || 1));
+      keepHTML = ` <span class="adr-cthulhu-mark" title="${game.i18n.localize(`${ADR.ID}.chat.${cthMode === "bonus" ? "bonusDie" : "penaltyDie"}`)}"><i class="fa-regular ${cthMode === "bonus" ? "fa-thumbs-up" : "fa-thumbs-down"} adr-keep-icon"></i>${n}</span>`;
+    }
     const isCoinCell = (die === game.i18n.localize(`${ADR.ID}.legend.coin`));
 
-    // Kopfzeile der Zelle: Münzzelle zeigt "Münzwurf" (kein "1x Münze"),
-    // alle anderen Zellen unverändert "Nx Wn" + ex-Sup + Modifikator.
+    // Münzzelle zeigt "Münzwurf" statt "1x Münze".
     const diceInfoHTML = isCoinCell
       ? game.i18n.localize(`${ADR.ID}.chat.coin-roll-label`)
-      : `${(die === game.i18n.localize(`${ADR.ID}.legend.wildDieChat`) ? "" : (cnt ? `${cnt}x ` : ""))}${die}${(starFlag ? "<sup class=\"adr-ex\">ex</sup>" : "")}${mod ? `<span class="adr-dice-mod adr-dice-mod-${mod.startsWith("+") ? "pos" : "neg"}">(${mod})</span>` : ""}`;
+      : `${(die === game.i18n.localize(`${ADR.ID}.legend.wildDieChat`) ? "" : (cnt ? `${cnt}x ` : ""))}${die}${(starFlag ? "<sup class=\"adr-ex\">ex</sup>" : "")}${keepHTML}${mod ? `<span class="adr-dice-mod adr-dice-mod-${mod.startsWith("+") ? "pos" : "neg"}">(${mod})</span>` : ""}`;
 
-    return `<div class="adr-dice-cell${isCoinCell ? " adr-coin-cell" : ""}">
+    return `<div class="adr-dice-cell${isCoinCell ? " adr-coin-cell" : ""}${isFudgeCell ? " adr-fudge-cell" : ""}">
     <div class="adr-dice-info">
       ${diceInfoHTML}
     </div>
-    <div class="adr-summary-total${highlight ? ' adr-highlight-ones' : ''}">
+    <div class="adr-summary-total${highlight ? ' adr-highlight-ones' : ''}${fudgeClass}">
       ${(die === game.i18n.localize(`${ADR.ID}.legend.coin`) && (!mod || mod === "0") && individualResults.length === 1)
         ? `~ ${game.i18n.localize(value == 1 ? `${ADR.ID}.chat.coin-tails` : `${ADR.ID}.chat.coin-heads`)} ~`
-        : (value !== undefined && value !== null ? value : `<span class="adr-dice-value">???</span>`)}
+        : (value !== undefined && value !== null ? (isFudgeCell ? adrSignedNumber(value) : value) : `<span class="adr-dice-value">???</span>`)}
       ${criticalHtml}
     </div>
   </div>`;
   };
 
-  // Multi-Pool-spezifischer Zellbau (eigene Hauptzeile pro Pool, ohne
-  // die parseDice-basierte Cnt/Die/Mod-Mechanik). Lokalisierungs- und
-  // Exploding-Sup-Logik in _adrBuildMultiPoolDisplayHTML.
+  // Zellbau für Multi-Pool ohne die parseDice-Mechanik.
   const buildMultiCell = (displayHTML, value, modHTML = "") => {
     return `<div class="adr-dice-cell">
       <div class="adr-dice-info">${displayHTML}${modHTML}</div>
@@ -1124,7 +1116,6 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     </div>`;
   };
 
-  // Ergebnisse für die Kritisch-Logik
   const mainIndRes = message.getFlag("argas-dice-roller", "mainIndividualResults") ?? [];
   const wildIndRes = message.getFlag("argas-dice-roller", "wildIndividualResults") ?? [];
   const hasWild = (wildResult != null);
@@ -1134,12 +1125,11 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   const totalDiceForCritical = hasWild ? (totalMain + 1) : totalMain;
   const onesForCritical = hasWild ? (onesMain + (wildResult == 1 ? 1 : 0)) : onesMain;
   const isCoinRow = !isMulti && (die1 === game.i18n.localize(`${ADR.ID}.legend.coin`));
-  // SWADE-Eigenschaftsproben werden IMMER mit explodierenden Würfeln gewürfelt.
-  // Wenn der Spieler Exploding NICHT angehakt hat, ist's garantiert keine
-  // Eigenschaftsprobe → kein Patzer-Verdacht (auch nicht weich).
+  // SWADE-Eigenschaftsproben explodieren immer — ohne Explodieren ist es keine
+  // Eigenschaftsprobe, also kein Patzer-Verdacht.
   const mainExploding = !!message.getFlag("argas-dice-roller", "mainExploding");
 
-  // Patzer-Anzeige bei Multi-Pool deaktiviert (Spec).
+  // Patzer-Anzeige bei Multi-Pool deaktiviert.
   let showCritical = !isMulti
     && mainExploding
     && hasWild && (wildResult == 1) && (onesForCritical > totalDiceForCritical / 2)
@@ -1148,10 +1138,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
 
   let cellsHtml;
   if (isMulti) {
-    // Multi-Pool-Hauptzeile: eigener Display-Text + optionale WD-Zelle.
-    // Modifikator wird einmalig (in der Main-Zelle) angezeigt — Wild Die
-    // zeigt im Multi-Modus keinen separaten Mod-Block, da der Spec-Layout
-    // mit „div. Würfel(+)" + WD-Zelle ohne Doppelung übersichtlicher ist.
+    // Modifikator nur einmal in der Hauptzelle, nicht an der WD-Zelle.
     const sumMod = Number(message.getFlag(ADR.ID, "appliedModifier")) || 0;
     const multiDisplayHTML = _adrBuildMultiPoolDisplayHTML(multiPool, hasWild, mainExploding);
     const modHTML = sumMod !== 0
@@ -1169,7 +1156,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   } else {
     cellsHtml = `${
       buildCell(cnt1, die1, mod1, mainResult, mainIndRes,
-        hasWild && game.settings.get("argas-dice-roller", "highlightNaturalOnes"), "")
+        game.settings.get("argas-dice-roller", "highlightNaturalOnes") && !message.getFlag(ADR.ID, "cthulhu"), "")
     }${
       hasWild
         ? `<div class="adr-iron-bar"><img src="${modulePath}/assets/layout/bar_${scifi ? "sf" : "f"}.webp" alt="Separator" /></div>${
@@ -1180,11 +1167,9 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     }`;
   }
 
-  // Ergebniszeile einfügen
   li.querySelector(".adr-actor-name")?.insertAdjacentHTML("afterend",
     `<div class="adr-dice-row">${cellsHtml}</div>`);
 
-  // Hinweis separat UNTER die Ergebniszeile
   if (showCritical) {
     const rows = li.querySelectorAll(".adr-dice-row");
     const lastRow = rows[rows.length - 1];
@@ -1195,16 +1180,9 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
   }
 
   // ── Patzer-Prüfung: Einzelwürfel ohne Wild Die zeigt 1 → GM-Button ──
-  // Bei Wildcards ist der Check sinnlos: Wildcards würden bei einer
-  // Eigenschaftsprobe immer einen Wild Die mitwerfen. Ein Einzelwürfel
-  // ohne Wild Die kann also keine Eigenschaftsprobe gewesen sein. Der
-  // Patzer-Check ist nur bei Statisten relevant. Das `isWildcard`-Flag
-  // wird beim Wurf in adr-dice-form.js gesetzt; bei alten Nachrichten
-  // ohne Flag fällt es auf `false` zurück → Verhalten wie bisher.
+  // Nur bei Statisten: Wildcards werfen bei Eigenschaftsproben immer einen Wild
+  // Die mit, ein Einzelwürfel ohne Wild Die ist bei ihnen keine Eigenschaftsprobe.
   const isWildcardSpeaker = !!message.getFlag(ADR.ID, "isWildcard");
-  // SWADE-Eigenschaftsproben sind immer explodierend. Ohne Explosion kein
-  // Patzer-Verdacht → der Check-Button entfällt. Bei Multi-Pool ebenfalls
-  // immer deaktiviert (Spec).
   const fumbleCheckNeeded = !isMulti && mainExploding && !hasWild && !isCoinRow && totalMain === 1
     && mainIndRes[0]?.value == 1
     && !isWildcardSpeaker
@@ -1217,12 +1195,10 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     const lastRow = rows[rows.length - 1];
 
     if (fumbleCheckResult === true) {
-      // Patzer bestätigt — Ergebnis rot + Ergebnis-Text
       const summaryTotal = li.querySelector(".adr-summary-total");
       if (summaryTotal) summaryTotal.classList.add("adr-highlight-ones");
-      // Im FumbleOverwrite-Pfad (W6=1 nach Reroll-1 beim Statisten) wird der
-      // Ergebnistext nicht separat, sondern als zusammenhängender Satz in der
-      // Hint-Region gerendert (siehe bennyFumbleOverwriteHintConfirmed).
+      // Im FumbleOverwrite-Pfad rendert die Hint-Region den Ergebnistext
+      // (bennyFumbleOverwriteHintConfirmed).
       if (message.getFlag(ADR.ID, "lastRerollFumbleOverwrite") !== true) {
         const keyword = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckYes`);
         const template = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckTextYes`);
@@ -1231,34 +1207,28 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
       }
 
     } else if (fumbleCheckResult === false) {
-      // Kein Patzer — Ergebnis-Text
       const keyword = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckNone`);
       const template = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckTextNo`);
       lastRow?.insertAdjacentHTML("afterend",
         `<div class="adr-fumble-check-result">${template.replace("{result}", `<span class="adr-fumble-denied-text">${keyword}</span>`)}</div>`);
 
     } else if (message.getFlag(ADR.ID, "fumbleCheckAccepted") === true) {
-      // GM hat die 1 als reguläres Ergebnis akzeptiert — kein Patzer-Check.
+      // GM hat die 1 akzeptiert — kein Patzer-Check.
 
     } else if (message.getFlag(ADR.ID, "pendingRerollFumbleDecision") === true) {
-      // Reroll-Pending-Fall: die Auswahl wird vom Pending-Hint unten gerendert.
+      // Auswahl rendert der Pending-Hint unten.
 
     } else if (message.getFlag(ADR.ID, "bennyUsed") === true) {
-      // Nach erfolgtem Benny-Reroll mit bereits getroffener Entscheidung —
-      // die Hint-Region kümmert sich um die Anzeige.
+      // Anzeige übernimmt die Hint-Region.
 
     } else {
-      // Auswahl-Container: GM klickbar, Nicht-GM sieht ausgegraute Buttons
-      // (analog Benny-Button-Pattern via adr-not-mine + title-Tooltip).
       const isGM = game.user.isGM;
       const acceptLabel = game.i18n.localize(`${ADR.ID}.requestRoll.acceptResultBtn`);
       const orLabel = game.i18n.localize(`${ADR.ID}.requestRoll.orChoice`);
       const line1 = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckBtn1`);
       const line2 = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckBtn2`);
       const notMineCls = isGM ? "" : " adr-not-mine";
-      // Inline-style mit !important: schlägt jede CSS-Regel, auch Foundry-
-      // eigene !important-Defaults für button:hover-Cursor. Reines CSS reicht
-      // hier nicht, weil das System-CSS höher spezifisch ist.
+      // Inline !important nötig: das System-CSS für button:hover ist spezifischer.
       const notMineAttrs = isGM
         ? ""
         : ` title="${game.i18n.localize(`${ADR.ID}.requestRoll.chatNoPermission`)}" style="cursor: not-allowed !important"`;
@@ -1270,7 +1240,6 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
         + `</div>`);
     }
 
-    // Scroll damit Ergebnis sichtbar ist (alle Clients)
     if (fumbleCheckResult != null) {
       setTimeout(() => {
         const scrollContainer = li.closest(".chat-scroll");
@@ -1284,40 +1253,26 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     }
   }
 
-  // ── Benny-Button im freien Wurf ──
   _adrInjectFreeRollBennyButton(li, message);
   _adrInjectFreeRollDiscardedHistory(li, message);
   _adrInjectFreeRollHint(li, message);
 });
 
 /* ================================================================ */
-/*  Free-Roll Benny-Button: Helpers + Klick-Handler (Placeholder)    */
+/*  Free-Roll Benny-Button: Helpers + Klick-Handler                  */
 /* ================================================================ */
 
-// Subjekt-Helfer wurden nach adr-benny-helpers.js ausgelagert, damit sie
-// sowohl vom Free-Roll-Pfad (hier) als auch vom Probenanforderungs-Pfad
-// (adr-request-roll-chat.js, NSC-Reroll → GM-Benny) benutzt werden können.
-// Imports oben in der Datei.
-
 /**
- * Patzer-Status für den freien Wurf. Analog zur Visualisierungs-Logik
- * in renderChatMessageHTML (showCritical) und zur Patzer-Sperre im
- * Single-Mode der Request-Roll. Bewusst NICHT über `_classifyFumble`
- * aus adr-request-roll-chat.js — der erwartet ein diceDetails-Schema,
- * das es im freien Wurf nicht gibt.
- *
- * Rückgabe:
- *   "confirmed"   — Patzer steht fest (Wildcard-Patzer ODER Statist mit
- *                   bestätigter Patzer-Prüfung). Reroll gesperrt.
- *   "needs-check" — Statist hat 1 gewürfelt, GM-W6-Check steht aus.
- *                   Reroll ist erlaubt (Patzer-Status noch nicht bestätigt).
- *   "none"        — kein Patzer-Verdacht.
+ * Patzer-Status des freien Wurfs. Bewusst NICHT über `_classifyFumble` aus
+ * adr-request-roll-chat.js — der erwartet ein diceDetails-Schema, das es im
+ * freien Wurf nicht gibt.
+ * @returns {"confirmed"|"needs-check"|"none"} confirmed = Reroll gesperrt,
+ *   needs-check = GM-W6-Check steht aus (Reroll erlaubt).
  */
 function _adrFreeRollFumbleStatus(message) {
   const f = message.flags?.[ADR.ID] || {};
 
-  // Multi-Pool: Patzer-Mechanik komplett aus (Spec). Reroll bleibt erlaubt,
-  // kein Patzer-Check, keine Bestätigungs-W6.
+  // Multi-Pool: Patzer-Mechanik aus, Reroll bleibt erlaubt.
   if (Array.isArray(f.multiPool) && f.multiPool.length > 0) return "none";
 
   if (f.fumbleCheckResult === true) return "confirmed";
@@ -1333,27 +1288,17 @@ function _adrFreeRollFumbleStatus(message) {
   const totalMain = mainIndRes.length;
   const onesMain = mainIndRes.filter(x => x?.value == 1).length;
 
-  // Münzwurf (dc): kein Patzer
   if (String(f.dieType || "").toLowerCase() === "dc") return "none";
 
   if (hasWild) {
-    // Wildcard-Wurf mit Wild Die: Wenn Wild Die = 1 UND mehr als die
-    // Hälfte aller Würfel = 1, sähe das nach einem Patzer aus —
-    // ABER nur, wenn es eine Eigenschaftsprobe war. Da wir das nicht
-    // wissen (auch Schadenswürfe, freie Mehrfach-Würfe etc. können
-    // diese Konstellation ergeben), wird der Benny-Reroll NICHT
-    // gesperrt. Der Spieler entscheidet selbst, ob er den Benny einsetzt.
-    // Der weiche Hinweis „Falls der Wurf eine Eigenschaftsprobe war …"
-    // wird unabhängig davon weiterhin angezeigt (siehe showCritical
-    // in der Ergebnis-Rendering-Logik).
+    // Mit Wild Die kann ein Patzer-Bild auch aus Schadens- oder Mehrfachwürfen
+    // entstehen; ob es eine Eigenschaftsprobe war, ist unbekannt — Reroll bleibt
+    // erlaubt, der weiche Hinweis (showCritical) erscheint trotzdem.
     return "none";
   }
 
-  // Statisten-Pfad: nur bei genau einem Hauptwürfel = 1 ist ein
-  // Patzer-Check sinnvoll. Wildcards ohne Wild Die können nie patzen
-  // (sie hätten bei einer Eigenschaftsprobe einen Wild Die mitgewürfelt).
-  // Zusätzlich: SWADE-Eigenschaftsproben sind immer explodierend — ohne
-  // Explosion kein Patzer-Verdacht.
+  // Statisten: nur genau ein Hauptwürfel = 1 ist ein Patzer-Verdacht. Wildcards
+  // ohne Wild Die und nicht explodierende Würfe sind keine Eigenschaftsproben.
   if (f.isWildcard) return "none";
   if (!f.mainExploding) return "none";
   if (totalMain === 1 && mainIndRes[0]?.value == 1) return "needs-check";
@@ -1361,41 +1306,28 @@ function _adrFreeRollFumbleStatus(message) {
 }
 
 /**
- * Benny-Button in die freie-Wurf-Karte injizieren. Wird im
- * renderChatMessageHTML aufgerufen, nachdem die Würfel-Anzeige + Patzer-
- * Bereich gerendert wurden.
- *
- * Layout: Toggle „Einzelergebnisse" links, Benny-Button mittig im
- * Restraum rechts. Realisiert über CSS-Grid in `.adr-toggle-row` (siehe
- * argas-dice-roller.css).
- *
- * Sichtbarkeit + Status:
- *   – Kein Akteur (GM-als-GM ohne Token) → Button ausgelassen.
- *   – Bestätigter Patzer → roter Ring + ✕, Klick gesperrt
- *     (SWADE-Regel: Patzer nicht reroll-bar).
- *   – Nicht-Owner-und-nicht-GM → ausgegraut.
- *   – Reroll bereits gemacht → grüner Ring (`bennyUsed`-Flag).
- *   – Sonst: aktiv.
+ * Benny-Button in die Karte des freien Wurfs injizieren. Zustände: bestätigter
+ * Patzer → gesperrt (SWADE: Patzer nicht reroll-bar), Nicht-Owner → ausgegraut,
+ * Reroll erfolgt → grüner Ring.
  */
 function _adrInjectFreeRollBennyButton(li, message) {
-  // Bennies sind eine reine SWADE-Mechanik — in anderen Systemen darf
-  // der Reroll-Button im freien Wurf gar nicht erst erscheinen.
+  // Bennies sind reine SWADE-Mechanik.
   if (game.system.id !== "swade") return;
 
   const f = message.flags?.[ADR.ID] || {};
-  if (!f.mainFormula) return;     // Kein freier Wurf
-  if (f.fate) return;             // Schicksalswurf: kein Reroll
-  if (f.requestRoll) return;      // Request-Roll: eigener Button-Pfad
+  if (!f.mainFormula) return;
+  if (f.fate) return;
+  if (f.requestRoll) return;      // eigener Button-Pfad
+  if (adrIsFudge(f.dieType)) return;  // Fudge, Cthulhu, Keep: keine SWADE-Mechaniken — kein Benny
+  if (f.cthulhu) return;
+  if (adrKeepModifier(f.keepMode)) return;
 
   const toggleContainer = li.querySelector(".adr-individual-toggle-container");
   if (!toggleContainer) return;
   const toggle = toggleContainer.querySelector(".adr-individual-toggle");
   if (!toggle) return;
 
-  // Idempotenz: alten Button-Wrapper aus Vorversion abräumen (kann als
-  // Sibling neben dem Toggle-Container existieren, falls die Karte schon
-  // mal mit dem alten Wrapper-Konzept gerendert wurde), und alten Benny-
-  // Button im Container selbst.
+  // Idempotenz bei erneutem Rendern.
   toggleContainer.querySelector(":scope > .adr-benny-btn")?.remove();
   toggleContainer.classList.remove("adr-has-benny");
   li.querySelector(":scope .adr-benny-btn-wrapper")?.remove();
@@ -1405,7 +1337,7 @@ function _adrInjectFreeRollBennyButton(li, message) {
 
   const fumbleStatus = _adrFreeRollFumbleStatus(message);
   const bennyUsed = !!f.bennyUsed;
-  const canClick = subjectCanClick(subject);
+  const canClick = subjectCanClick(subject, message);
 
   const classes = ["adr-benny-btn"];
   let title;
@@ -1423,14 +1355,9 @@ function _adrInjectFreeRollBennyButton(li, message) {
     );
   }
 
-  // Benny-Button als drittes Kind in den Toggle-Container — ans ENDE,
-  // also NACH den Details. Grund: der Toggle-Klick-Handler ermittelt
-  // den Details-Container über `this.nextElementSibling`. Würde der Button
-  // direkt nach dem Toggle eingehängt, wäre nextElementSibling der Button
-  // statt der Details und der Klick würde nicht mehr aufklappen.
-  // Visuell platziert das Grid (CSS: `.adr-has-benny`) den Button
-  // trotzdem in Spalte 3, Zeile 1 (rechts neben dem Toggle) — die DOM-
-  // Reihenfolge ist davon unabhängig.
+  // Button ans ENDE des Containers, NACH den Details: der Toggle-Handler
+  // findet die Details über `this.nextElementSibling`. Die Position rechts
+  // neben dem Toggle regelt das Grid (`.adr-has-benny`).
   toggleContainer.classList.add("adr-has-benny");
 
   const btn = document.createElement("button");
@@ -1443,34 +1370,39 @@ function _adrInjectFreeRollBennyButton(li, message) {
   toggleContainer.appendChild(btn);
 }
 
+/** Chat-Kürzel des Fudge-Würfels: „WF" (de) bzw. „dF" (en). */
+function adrFudgeChatLabel() {
+  return String(game.i18n.lang || "").startsWith("de") ? "WF" : "dF";
+}
+
 /**
- * Würfelt einen freien Wurf neu — gleiche Parameter wie der Ursprungs-
- * wurf (aus den Phase-0-Flags dieType/dieCount/appliedModifier +
- * mainExploding und implizitem hasWildDie aus wildResult).
- * Identische Logik wie in adr-dice-form.js `_rollDie`, nur ohne die
- * UI-Bindung des Würfelfensters.
+ * Würfelt einen freien Wurf mit den Parametern des Ursprungswurfs (aus den
+ * Flags) neu. Muss mit `_rollDie` in adr-dice-form.js übereinstimmen.
  */
 async function _adrFreshFreeRoll(message) {
   const f = message.flags?.[ADR.ID] || {};
 
-  // Multi-Pool-Pfad: rekonstruiert den Pool aus den Flags und wirft alle
-  // Kategorien gemeinsam neu. Tweaks und Patzer-Mechanik bleiben aus
-  // (passend zum Initial-Wurf, Spec).
   if (Array.isArray(f.multiPool) && f.multiPool.length > 0) {
     return _adrFreshMultiPoolRoll(f);
   }
 
   const count = Number(f.dieCount) || 1;
   const type = String(f.dieType || "w6");
+  // Fudge/Cthulhu/Keep haben keinen Benny-Button; defensiv abfangen, damit
+  // nie ein W6 als „Nachwurf" entsteht.
+  if (adrIsFudge(type)) return null;
+  if (f.cthulhu) return null;
+  if (adrKeepModifier(f.keepMode)) return null;
   const faces = (type === "dc") ? 2 : (Number(String(type).replace(/^[dDwW]/, "")) || 6);
-  const isExploding = !!f.mainExploding && type !== "dc";
+  // kh/kl schließt Explodieren aus (wie beim Ursprungswurf).
+  const keep = (type !== "dc" && count > 1) ? adrKeepModifier(f.keepMode) : null;
+  const isExploding = !!f.mainExploding && type !== "dc" && !keep;
   const hasWildDie = (f.wildResult != null);
   const sumMod = Number(f.appliedModifier) || 0;
 
-  // Haupt-Würfel
   const mainTerm = new foundry.dice.terms.Die({
     number: count, faces,
-    modifiers: isExploding ? [adrExplodingModifier()] : [],
+    modifiers: keep ? [keep] : (isExploding ? [adrExplodingModifier()] : []),
   });
   const mainTerms = [mainTerm];
   if (sumMod !== 0) {
@@ -1479,7 +1411,7 @@ async function _adrFreshFreeRoll(message) {
   }
   const mainRoll = await Roll.fromTerms(mainTerms).evaluate();
 
-  // Münzwurf (dc): Werte 1/2 zu 0/1 normalisieren (analog Ursprungswurf)
+  // Münze: Werte 1/2 zu 0/1 normalisieren (wie beim Ursprungswurf).
   if (type === "dc" && mainRoll?.dice?.length) {
     for (const r of mainRoll.dice[0].results) {
       r.result = (r.result === 2) ? 1 : 0;
@@ -1487,7 +1419,6 @@ async function _adrFreshFreeRoll(message) {
     mainRoll._total = mainRoll.dice[0].results.reduce((a, r) => a + r.result, 0);
   }
 
-  // Wild Die (falls Ursprungswurf einen hatte) — immer 1W6 explodierend
   let wildRoll = null;
   if (hasWildDie) {
     const wildTerm = new foundry.dice.terms.Die({
@@ -1522,7 +1453,7 @@ async function _adrFreshMultiPoolRoll(f) {
     terms.push(new foundry.dice.terms.Die({
       number: p.count,
       faces: p.faces,
-      modifiers: (isExploding && p.faces !== 100) ? [adrExplodingModifier()] : [],
+      modifiers: isExploding ? [adrExplodingModifier()] : [],
     }));
   }
   if (sumMod !== 0) {
@@ -1545,25 +1476,18 @@ async function _adrFreshMultiPoolRoll(f) {
 }
 
 /**
- * Extrahiert Anzeigedaten (Einzelergebnisse + Highlights) aus den
- * frisch-gerollten Roll-Objekten. Gleiche Auswertungslogik wie der
- * Einzelwurf in adr-dice-form.js (`_rollDie`).
- *
- * Bei Multi-Pool (`pool` gesetzt) werden alle Würfel-Terme abgegangen
- * (statt nur dice[0]) und zusätzlich kategorisierte `multiPoolResults`
- * zurückgegeben. Highlights bleiben false (Patzer-Mechanik aus, Spec).
+ * Extrahiert Anzeigedaten (Einzelergebnisse + Highlights) aus frischen
+ * Roll-Objekten; muss mit `_rollDie` in adr-dice-form.js übereinstimmen.
+ * Multi-Pool liefert zusätzlich `multiPoolResults`, Highlights bleiben aus.
  */
 function _adrExtractFreeRollData(mainRoll, wildRoll, fumbleEnabled, pool = null) {
   function extractIndividual(roll) {
     if (!roll?.dice?.length) return [];
-    // Über ALLE Würfel-Terme (bei Multi-Pool > 1, sonst genau 1). Die
-    // Eltern-Kind-Zuordnung der Explosionen erledigt adrBuildDieResults.
     return roll.dice.flatMap(dieEntry => adrBuildDieResults(dieEntry));
   }
   const mainIndividualResults = extractIndividual(mainRoll);
   const wildIndividualResults = extractIndividual(wildRoll);
 
-  // Kategorisierte Ergebnisse pro Pool-Kategorie (nur bei Multi-Pool gesetzt)
   let multiPoolResults = null;
   if (Array.isArray(pool) && pool.length > 0) {
     multiPoolResults = [];
@@ -1578,10 +1502,10 @@ function _adrExtractFreeRollData(mainRoll, wildRoll, fumbleEnabled, pool = null)
   }
 
   let mainHighlight = false, wildHighlight = false;
-  // Bei Multi-Pool: keine Highlight-Setzung (Patzer-Mechanik per Spec aus).
   if (fumbleEnabled && !Array.isArray(pool)) {
     if (mainRoll?.dice?.length) {
-      const vals = mainRoll.dice[0].results.map(r => r.result);
+      // Verworfene Würfel (kh/kl) zählen nicht mit.
+      const vals = mainRoll.dice[0].results.filter(r => !r.discarded).map(r => r.result);
       const ones = vals.filter(x => x === 1).length;
       if (vals.length === 1 && ones === 1) mainHighlight = true;
       else if (vals.length > 1 && ones > (vals.length / 2)) mainHighlight = true;
@@ -1603,11 +1527,7 @@ function _adrExtractFreeRollData(mainRoll, wildRoll, fumbleEnabled, pool = null)
   return out;
 }
 
-/**
- * Formatiert eine Reroll-Nummer als Ordinalzahl für die aktuelle Sprache.
- * Deutsch: "2", "3", "4" (Template enthält den Punkt selbst).
- * Englisch: "2nd", "3rd", "4th", ...
- */
+/** Ordinalzahl der Reroll-Nummer: en "2nd"/"3rd", de nur die Zahl (Punkt steht im Template). */
 function _adrFormatOrdinal(n) {
   const lang = game.i18n?.lang || "de";
   if (lang.startsWith("en")) {
@@ -1622,18 +1542,9 @@ function _adrFormatOrdinal(n) {
 }
 
 /**
- * Tauscht den aktuell geltenden Wurf (mainResult & Co.) mit dem letzten
- * Eintrag aus previousRolls. Mutiert das übergebene flags-Objekt.
- *
- * Wird im Pending-Patzer-Pfad benutzt: nach einer Pending-Entscheidung
- * „Patzer prüfen" mit W6=1 wird der bisher als verworfen gespeicherte
- * Reroll-1 zum geltenden mainResult, der bisher sichtbare alte (gute)
- * Wurf wandert in die History (mit Patzer-Vorrang).
- *
- * Bei „Besseres Ergebnis behalten" oder W6>1 gibt es keinen Swap mehr —
- * der alte Wurf war im invertierten Pending-Datenmodell ohnehin schon
- * mainResult. Die jeweiligen Handler markieren dort nur den letzten
- * previousRolls-Eintrag.
+ * Tauscht den geltenden Wurf (mainResult & Co.) mit dem letzten Eintrag aus
+ * previousRolls; mutiert `flags`. Nur im Pending-Pfad bei bestätigtem Patzer
+ * (W6=1) nötig — sonst ist der alte Wurf im Pending-Datenmodell ohnehin mainResult.
  */
 function _adrPendingDecisionSwap(flags) {
   const oldData = flags.previousRolls.pop();
@@ -1645,11 +1556,8 @@ function _adrPendingDecisionSwap(flags) {
     wildResult: flags.wildResult,
     wildIndividualResults: flags.wildIndividualResults,
     wildHighlight: flags.wildHighlight,
-    // Seq des bisher aktuellen (alten, guten) Wurfs.
     seq: flags.rollSeq ?? null,
   };
-  // FumbleCheck-Felder des bisher aktuellen Wurfs (falls vorhanden) mit
-  // in die History übernehmen.
   if (flags.fumbleCheckResult !== undefined) newDiscarded.fumbleCheckResult = flags.fumbleCheckResult;
   if (flags.fumbleCheckDie !== undefined) newDiscarded.fumbleCheckDie = flags.fumbleCheckDie;
   flags.previousRolls.push(newDiscarded);
@@ -1660,26 +1568,16 @@ function _adrPendingDecisionSwap(flags) {
   flags.wildResult = oldData.wildResult;
   flags.wildIndividualResults = oldData.wildIndividualResults;
   flags.wildHighlight = oldData.wildHighlight;
-  // Seq des Reroll-1-Wurfs übernehmen (wird zum geltenden Wurf).
   if (oldData.seq != null) flags.rollSeq = oldData.seq;
-  // Falls der alte Wurf einen Patzer-Check trug, mit zurückholen
   if (oldData.fumbleCheckResult !== undefined) flags.fumbleCheckResult = oldData.fumbleCheckResult;
   if (oldData.fumbleCheckDie !== undefined) flags.fumbleCheckDie = oldData.fumbleCheckDie;
 }
 
 /**
- * Schreibt das ADR-Flag-Objekt einer ChatMessage neu und entfernt dabei
- * die in `removals` genannten Schlüssel zuverlässig aus der DB.
- *
- * Foundry merget Flag-Sub-Objekte beim `update()` rekursiv — ein bloßes
- * Überschreiben von `flags[ADR.ID]` ließe entfernte Schlüssel also stehen.
- * Statt der `-=`-Lösch-Syntax (seit Foundry v14 deprecatet, Wegfall mit
- * v16) wird dafür die stabile `unsetFlag`-API genutzt: sie kapselt die
- * versionsabhängige Lösch-Mechanik und funktioniert unter v13 wie v14.
- *
- * @param {ChatMessage} message   Ziel-Nachricht.
- * @param {object}      newFlags  Neuer Inhalt von flags[ADR.ID].
- * @param {string[]}    removals  Schlüssel, die aus der DB entfernt werden.
+ * Schreibt das ADR-Flag-Objekt neu und entfernt `removals` aus der DB.
+ * Foundry merget Flag-Objekte bei `update()` rekursiv, entfernte Schlüssel
+ * blieben sonst stehen; `unsetFlag` statt der `-=`-Syntax (seit v14 deprecatet).
+ * @param {string[]} removals Schlüssel relativ zum ADR-Namespace.
  */
 async function _adrWriteFlags(message, newFlags, removals = []) {
   await message.update({ [`flags.${ADR.ID}`]: newFlags });
@@ -1687,44 +1585,25 @@ async function _adrWriteFlags(message, newFlags, removals = []) {
 }
 
 /**
- * Wendet einen Benny-Reroll auf die Message-Flags an. Mutiert das
- * übergebene Flag-Objekt analog zu `_applyBennyRerollSingle` aus
- * adr-request-roll-chat.js, aber auf Message-Flag-Ebene statt entry.
- *
- * Vergleichsbasis: max(mainResult, wildResult) — der „effektive" Wert
- * wie in SWADE. Bei Würfen ohne Wild Die: nur mainResult.
- *
- * Drei Ergebnis-Pfade:
- *   1. Reroll besser → Overwrite, lastRerollProtected=false
- *   2. NSC-Reroll mit einer 1 (Patzer-Verdacht) → Overwrite mit
- *      lastRerollFumbleOverwrite=true. SWADE-Regel: Patzer ist final,
- *      auch wenn er numerisch schlechter als der alte Wurf ist.
- *      Schutz greift bei Patzer-Verdacht nicht.
- *   3. Sonst → Schutz, alter Wurf bleibt, lastRerollProtected=true.
- *
- * Sonderfall Münzwurf (dieType === "dc"): kein Wertvergleich (Werte 0/1
- * sind symbolisch). Neuer Wurf gilt immer, alter Wurf in History.
- *
- * Returnt ein Array mit Flag-Schlüsseln (relativ zum ADR-Namespace), die
- * aus der DB entfernt werden müssen, weil Foundry beim message.update()
- * Flag-Sub-Objekte rekursiv merget — ein bloßes `delete flags.foo` im
- * Plain-Object würde nicht greifen, der alte Wert würde aus der DB
- * zurückgemergt. Das Entfernen übernimmt `_adrWriteFlags`.
+ * Wendet einen Benny-Reroll auf die Message-Flags an (mutiert `flags`;
+ * Gegenstück zu `_applyBennyRerollSingle` in adr-request-roll-chat.js).
+ * Vergleichsbasis ist max(mainResult, wildResult). Pfade: besser → Overwrite;
+ * Patzer → Overwrite trotz schlechterem Wert (SWADE: Patzer ist final);
+ * sonst Schutz. Münzwurf: kein Wertvergleich, neuer Wurf gilt immer.
+ * @returns {string[]} Flag-Schlüssel, die `_adrWriteFlags` aus der DB entfernen
+ *   muss — ein `delete` im Plain-Object greift wegen des rekursiven Merges nicht.
  */
 function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
   const removals = [];
 
   if (!Array.isArray(flags.previousRolls)) flags.previousRolls = [];
 
-  // ── Sequenznummer-Tracking ──
-  // currentSeq = Position des aktuell geltenden Wurfs in der chronologischen
-  // Reihenfolge. Fallback 1 für Legacy-Nachrichten ohne rollSeq-Flag.
-  // newSeq = Position des neuen Benny-Wurfs (immer höher als alle bisherigen).
+  // Sequenznummern: Fallback 1 für Nachrichten ohne rollSeq-Flag.
   const currentSeq = flags.rollSeq ?? 1;
   const newSeq = flags.nextRollSeq ?? (flags.previousRolls.length + 2);
   flags.nextRollSeq = newSeq + 1;
 
-  // Münzwurf: kein Wertvergleich → neuer Wurf gilt immer
+  // Münzwurf: kein Wertvergleich, neuer Wurf gilt immer.
   if (flags.dieType === "dc") {
     const histEntry = {
       mainResult: flags.mainResult,
@@ -1751,12 +1630,7 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     return removals;
   }
 
-  // ── Multi-Pool-Pfad ──
-  // Spec: keine Patzer-Mechanik, kein Pending. Reine Wertvergleichs-Logik
-  // mit max(main, wild). Verbesserung → alter Wurf in History, neuer
-  // wird geltend; sonst Schutz greift. multiPoolResults wandert pro
-  // Eintrag in die History, damit die kategorisierte Detail-Anzeige
-  // auch für verworfene Würfe greift.
+  // ── Multi-Pool-Pfad: keine Patzer-Mechanik, kein Pending, nur Wertvergleich ──
   if (Array.isArray(flags.multiPool) && flags.multiPool.length > 0) {
     const oldMain = Number(flags.mainResult) || 0;
     const oldWild = (flags.wildResult != null) ? Number(flags.wildResult) : null;
@@ -1767,7 +1641,6 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     const overwriteByBetter = newEffective > oldEffective;
 
     if (overwriteByBetter) {
-      // Alt → History, neu → aktuell
       flags.previousRolls.push({
         mainResult: flags.mainResult,
         mainIndividualResults: flags.mainIndividualResults,
@@ -1788,7 +1661,6 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
       flags.rollSeq = newSeq;
       flags.lastRerollProtected = false;
     } else {
-      // Schutz greift: alter Wurf bleibt, neuer wird verworfen → History
       flags.previousRolls.push({
         mainResult: newData.mainResult,
         mainIndividualResults: newData.mainIndividualResults,
@@ -1807,13 +1679,8 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     return removals;
   }
 
-  // ── Patzer-Override-Pfad (SWADE-Regel) ──
-  // Wildcard-Patzer-Konstellation im Reroll (Wild=1 + Mehrheit Einsen,
-  // mainExploding) übersteuert den Verschlechterungsschutz: alter (guter) Wurf
-  // wandert in previousRolls, der neue Patzer-Wurf wird geltend mit
-  // lastRerollFumbleOverwrite=true. Eindeutig ohne W6-Check.
-  // NSC-1 fällt NICHT hier rein (Klassifikation "needs-check") — das läuft
-  // weiterhin über den Pending-Pfad mit GM-Entscheidung.
+  // ── Patzer-Override (SWADE): Wildcard-Patzer im Reroll übersteuert den
+  // Verschlechterungsschutz. NSC-1 ("needs-check") läuft über den Pending-Pfad. ──
   const newClassification = _adrClassifyHistoryFumble(newData, isWildcardSpeaker, !!flags.mainExploding);
   if (newClassification === "confirmed") {
     const histEntry = {
@@ -1853,11 +1720,8 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
   const oldEffective = (oldWild != null) ? Math.max(oldMain, oldWild) : oldMain;
   const newEffective = (newWild != null) ? Math.max(newMain, newWild) : newMain;
 
-  // NSC-Patzer-Vorrang: Statisten-Reroll mit Wert 1 (potenzieller Patzer)
-  // überschreibt den alten Wurf, auch wenn numerisch schlechter. Der GM
-  // kann anschließend per W6-Check verifizieren.
-  // SWADE-Eigenschaftsproben sind immer explodierend — ohne Explosion kein
-  // Patzer-Verdacht, also auch kein Pending-Pfad.
+  // Statisten-Reroll mit 1 = potenzieller Patzer; ohne Explodieren keine
+  // Eigenschaftsprobe, also kein Pending-Pfad.
   const newIsPotentialFumble = !!flags.mainExploding
     && !isWildcardSpeaker
     && newWild == null
@@ -1866,15 +1730,10 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     && newData.mainIndividualResults[0]?.value == 1;
 
   const overwriteByBetter = newEffective > oldEffective;
-  // SWADE-Regel: Statisten-Reroll mit Wert 1 ist potenzieller Patzer.
-  // Statt automatisch den alten Wurf zu überschreiben, geht die Karte
-  // in den Pending-Zustand: der neue Wurf ist sichtbar, aber die finale
-  // Entscheidung (Annehmen → Benny-Schutz | Patzer prüfen → W6) trifft
-  // der GM per Knopfdruck. Erst nach dem Klick wird der Stand fixiert.
+  // Pending: die Entscheidung (Annehmen → Schutz | Patzer prüfen → W6) trifft der GM.
   const goesPending = newIsPotentialFumble && !overwriteByBetter;
 
   if (overwriteByBetter) {
-    // Alter Wurf in History (mit seiner ursprünglichen Seq)
     const histEntry = {
       mainResult: flags.mainResult,
       mainIndividualResults: flags.mainIndividualResults,
@@ -1888,7 +1747,6 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     if (flags.fumbleCheckDie !== undefined) histEntry.fumbleCheckDie = flags.fumbleCheckDie;
     flags.previousRolls.push(histEntry);
 
-    // Neuer Wurf als geltend (mit neuer Seq)
     flags.mainResult = newData.mainResult;
     flags.mainIndividualResults = newData.mainIndividualResults;
     flags.mainHighlight = newData.mainHighlight;
@@ -1903,17 +1761,10 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
     delete flags.fumbleCheckDie;
     removals.push("fumbleCheckResult", "fumbleCheckDie");
   } else if (goesPending) {
-    // Pending-State (invertiertes Datenmodell): alter (guter) Wurf BLEIBT
-    // geltend, der Reroll-1 wandert direkt in previousRolls. Der Hint
-    // erklärt die Situation, zwei Buttons bieten dem GM die Entscheidung:
-    //   • „Besseres Ergebnis behalten" → Schutz finalisieren (kein Swap),
-    //     verworfener Reroll-1 wird mit fumbleCheckSkipped markiert.
-    //   • „Patzer prüfen" → W6 würfeln. W6=1 → _adrPendingDecisionSwap
-    //     macht den Reroll-1 nachträglich zum geltenden Wurf (Override);
-    //     W6>1 → kein Swap, alter Wurf bleibt geltend, Reroll-1 in
-    //     previousRolls bekommt fumbleCheckResult=false + fumbleCheckDie.
-    // mainResult/rollSeq und fumbleCheckResult/Die des alten Wurfs werden
-    // nicht angefasst — sie bleiben für die finale Entscheidung erhalten.
+    // Pending-Datenmodell: der alte Wurf BLEIBT geltend, die Reroll-1 wandert
+    // in previousRolls. mainResult/rollSeq/fumbleCheck* des alten Wurfs bleiben
+    // für die GM-Entscheidung unangetastet (Annehmen → fumbleCheckSkipped;
+    // W6=1 → _adrPendingDecisionSwap; W6>1 → fumbleCheckResult=false am Eintrag).
     flags.previousRolls.push({
       mainResult: newData.mainResult,
       mainIndividualResults: newData.mainIndividualResults,
@@ -1938,7 +1789,6 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
       wildHighlight: newData.wildHighlight,
       seq: newSeq,
     });
-    // current bleibt, rollSeq bleibt unverändert
     flags.lastRerollProtected = true;
     delete flags.lastRerollFumbleOverwrite;
     removals.push("lastRerollFumbleOverwrite");
@@ -1948,18 +1798,11 @@ function _adrApplyBennyRerollFree(flags, newData, isWildcardSpeaker) {
 }
 
 /**
- * Klassifiziert einen einzelnen History-Eintrag aus `previousRolls`
- * nach SWADE-Patzer-Kategorien — analog `_classifyFumble` aus
- * adr-request-roll-chat.js, aber für das Free-Roll-Flag-Schema.
- *
- *   "confirmed"   — eindeutiger Patzer (Wildcard-Patzer oder geprüfter Statisten-1)
- *   "needs-check" — Statisten-1 ohne Prüfung
- *   "none"        — kein Patzer-Verdacht
- *
- * `mainExploding` ist eine Top-Level-Eigenschaft der Message (gilt für
- * alle Würfe der Serie, weil Rerolls mit identischer Konfiguration
- * laufen). Ohne Explosion kann es nach SWADE-Regeln keine
- * Eigenschaftsprobe gewesen sein → kein Patzer-Verdacht.
+ * Klassifiziert einen History-Eintrag nach SWADE-Patzer-Kategorien (Gegenstück
+ * zu `_classifyFumble` in adr-request-roll-chat.js für das Free-Roll-Schema).
+ * `mainExploding` gilt für die ganze Reroll-Serie; ohne Explodieren keine
+ * Eigenschaftsprobe, also kein Patzer-Verdacht.
+ * @returns {"confirmed"|"needs-check"|"none"}
  */
 function _adrClassifyHistoryFumble(entry, isWildcardSpeaker, mainExploding) {
   if (!entry) return "none";
@@ -1984,23 +1827,10 @@ function _adrClassifyHistoryFumble(entry, isWildcardSpeaker, mainExploding) {
 }
 
 /**
- * Voll-Rebuild des `.adr-individual-details`-Bereichs in chronologischer
- * Würfel-Reihenfolge. Alle Würfe (verworfene + aktuell geltender) werden
- * nach ihrer Sequenznummer (`seq` / `rollSeq`) sortiert und in dieser
- * Reihenfolge ausgegeben — von oben (frühester Wurf) nach unten
- * (jüngster Wurf). Der aktuell geltende Wurf bekommt KEINE
- * `adr-individual-discarded`-Klasse und steht damit ohne Durchstreichung
- * an seiner echten chronologischen Position (meist unten, aber bei
- * „Initialwurf war Top, Bennies schlechter"-Szenarien auch oben).
- *
- * Inline-Prüfwürfel: ist ein Wurf ein einzelner Würfel mit Wert 1 und
- * existiert ein W6-Prüfergebnis (`fumbleCheckDie`), wird dieser
- * Prüfwürfel als kompakter Span direkt rechts neben die 1 gehängt.
- *
- * Legacy-Fallback: fehlt das `seq`-Feld an einem Eintrag (z.B. bei alten
- * Chat-Nachrichten, die vor der Einführung erstellt wurden), wird der
- * Array-Index als Seq verwendet — das reproduziert das alte Verhalten
- * (Verwerfungs-Reihenfolge) für solche Nachrichten ohne Crash.
+ * Voll-Rebuild von `.adr-individual-details`: alle Würfe (verworfene + geltender)
+ * chronologisch nach `seq`/`rollSeq` sortiert; der geltende Wurf steht ohne
+ * Durchstreichung an seiner echten Position. Fehlt `seq` (alte Nachrichten),
+ * dient der Array-Index als Reihenfolge.
  */
 function _adrInjectFreeRollDiscardedHistory(li, message) {
   const f = message.flags?.[ADR.ID] || {};
@@ -2008,10 +1838,8 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
   const details = li.querySelector(".adr-individual-details");
   if (!details) return;
 
-  // Nichts zu rendern? Kein aktueller Wurf vorhanden → Details unverändert lassen.
   if (f.mainResult == null && prev.length === 0) return;
 
-  // Einträge sammeln (Discarded + aktueller Wurf).
   const entries = [];
   prev.forEach((p, i) => {
     entries.push({
@@ -2035,23 +1863,15 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
     isCurrent: true,
   });
 
-  // Chronologisch sortieren (kleinste seq oben).
   entries.sort((a, b) => a.seq - b.seq);
 
-  // Details komplett neu aufbauen.
   details.innerHTML = "";
 
   const dieLabel = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckDieLabel`);
-  // Modifikator ist im freien Wurf konstant über Reroll-Kette (gleiche Parameter
-  // wie Ursprungswurf, siehe _adrFreshFreeRoll). Alle Einträge benutzen denselben
-  // Wert. null/undefined → kein Mod-Span vom Helper.
+  // Modifikator ist über die ganze Reroll-Kette konstant.
   const appliedMod = (f.appliedModifier != null) ? Number(f.appliedModifier) : null;
 
   // ── Multi-Pool-Pfad ──
-  // Bei Multi-Pool wird pro Eintrag eine kategorisierte Detail-Box gerendert
-  // (statt der flachen Single-Die-Liste). Falls multiPoolResults im History-
-  // Eintrag fehlen sollte (z. B. sehr alte Nachricht ohne das Feld), fällt
-  // die Box auf den flachen Helper-Pfad zurück.
   const isMulti = Array.isArray(f.multiPool) && f.multiPool.length > 0;
   if (isMulti) {
     for (const e of entries) {
@@ -2066,7 +1886,7 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
       if (mpr.length) {
         el.innerHTML = _adrBuildMultiPoolDetailsHTML(mpr, p.wildResult, p.wildIndividualResults, appliedMod);
       } else {
-        // Fallback: flacher Pfad (alter Eintrag ohne multiPoolResults-Feld)
+        // Alte Einträge ohne multiPoolResults: flacher Pfad.
         const wildInd = Array.isArray(p.wildIndividualResults) ? p.wildIndividualResults : [];
         el.innerHTML = _buildInlineRollContent({
           mainHTML: _renderDicePrecomputed(mainInd),
@@ -2079,7 +1899,7 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
     return;
   }
 
-  // ── Single-Die-Pfad (unverändert) ──
+  // ── Single-Die-Pfad ──
   for (const e of entries) {
     const p = e.data;
     const discardCls = e.isCurrent ? "" : " adr-individual-discarded";
@@ -2087,8 +1907,7 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
     const mainInd = Array.isArray(p.mainIndividualResults) ? p.mainIndividualResults : [];
     if (!mainInd.length && p.wildResult == null) continue;
 
-    // Inline-Prüfwürfel: nur bei genau einem Würfel mit Wert 1 und
-    // vorhandenem W6-Prüfwurf (Statisten-Patzer-Check-Kontext).
+    // W6-Prüfwürfel direkt neben der 1.
     let inlineCheckHTML = "";
     if (mainInd.length === 1 && Number(mainInd[0]?.value) === 1 && p.fumbleCheckDie != null) {
       const dieCss = p.fumbleCheckDie === 1 ? "min" : "";
@@ -2113,24 +1932,9 @@ function _adrInjectFreeRollDiscardedHistory(li, message) {
 }
 
 /**
- * Hinweis-Element nach Benny-Reroll. Vier+Eins Varianten:
- *   – `pendingRerollFumbleDecision` → Pending: grün/rot-Auswahl
- *                                     (Annehmen → Schutz | W6-Patzer-Check)
- *   – `lastRerollFumbleOverwrite`   → NSC-Patzer-Vorrang-Hinweis
- *                                     (nur via Pending → roter Pfad bestätigt)
- *   – `lastRerollProtected`         → Schutz-Hinweis (mit Patzer-Sub-Logik
- *                                     analog Single-Mode). Hat der GM
- *                                     im Pending-Pfad ohne Check angenommen,
- *                                     markiert `fumbleCheckSkipped` den
- *                                     Discarded — dann nur Schutz-Text ohne
- *                                     „Allerdings war eine 1…"-Zusatz.
- *   – Münzwurf (dieType==="dc")     → eigene Hinweis-Zeile, keine Vergleichs-
- *                                     bewertung
- *   – sonst (bei `bennyUsed`)       → Verbesserungs-Hinweis
- *
- * Wird zwischen Wurf-Zeile (.adr-dice-row) und Toggle-Container
- * eingefügt, damit der Hinweis prominent oberhalb der Einzelergebnisse
- * sitzt.
+ * Hinweis nach Benny-Reroll, je nach Flag: Pending-Auswahl, Patzer-Vorrang,
+ * Schutz (ggf. mit „Allerdings war eine 1"-Zusatz), Münzwurf oder Verbesserung.
+ * Sitzt zwischen Wurf-Zeile und Toggle-Container.
  */
 function _adrInjectFreeRollHint(li, message) {
   const f = message.flags?.[ADR.ID] || {};
@@ -2150,8 +1954,7 @@ function _adrInjectFreeRollHint(li, message) {
   let lastDiscarded = null;
   let renderPendingChoice = false;
 
-  // Reroll-Zähler: prev.length === 1 → erster Reroll (alte Keys ohne {n}),
-  // ab 2 → Keys mit {n}-Platzhalter.
+  // Ab dem zweiten Reroll Keys mit {n}-Platzhalter.
   const rerollNum = prev.length;
   const useCounter = rerollNum >= 2;
   const ordinal = useCounter ? _adrFormatOrdinal(rerollNum) : null;
@@ -2162,19 +1965,12 @@ function _adrInjectFreeRollHint(li, message) {
   };
 
   if (f.pendingRerollFumbleDecision) {
-    // Reroll ergab eine Statisten-1 → alter Wurf bleibt geltend, GM entscheidet.
-    // Erklärungstext + Auswahl-Buttons unten.
     hintHTML = `<div class="adr-benny-protected-line">`
       + localizeHint("pendingFumblePotentialHint") + `</div>`;
     renderPendingChoice = true;
   } else if (f.lastRerollFumbleOverwrite) {
-    // Patzer-Vorrang. Drei Sub-Fälle:
-    //   a) NSC-1, W6-bestätigt → fumbleCheckResult=true → kombinierter Text
-    //      „Reroll war 1 + Patzer bestätigt".
-    //   b) Wildcard-Patzer im Reroll → eindeutig ohne W6 → Critical-Text
-    //      „Reroll war kritischer Fehlschlag".
-    //   c) Fallback (NSC-1 ohne fumbleCheckResult, sollte normalerweise nicht
-    //      erreichbar sein): bisheriger 1er-Text.
+    // Patzer-Vorrang: W6-bestätigte NSC-1, Wildcard-Patzer oder (normalerweise
+    // unerreichbarer) Fallback ohne fumbleCheckResult.
     const currentClass = _adrClassifyHistoryFumble({
       mainIndividualResults: f.mainIndividualResults,
       wildResult: f.wildResult,
@@ -2193,23 +1989,14 @@ function _adrInjectFreeRollHint(li, message) {
         + localizeHint("bennyFumbleOverwriteHint") + `</div>`;
     }
   } else if (f.lastRerollProtected) {
-    // Schutz-Pfad — letzten Discarded klassifizieren
     lastDiscarded = prev[prev.length - 1];
     const cls = _adrClassifyHistoryFumble(lastDiscarded, isWildcardSpeaker, !!f.mainExploding);
     const checkSkipped = !!lastDiscarded?.fumbleCheckSkipped;
 
     if (cls === "confirmed") {
-      // Differenzierung: Statist mit W6-bestätigtem Patzer (fumbleCheckResult
-      // === true) ist eindeutig — der bestehende harte Text + komplett rote
-      // Zeile bleiben.
-      // Wildcard-Patzer (Wild Die = 1, überwiegend 1en) ist dagegen nur eine
-      // POTENZIELLE Patzer-Konstellation, weil unbekannt ist, ob's eine
-      // Eigenschaftsprobe war. Hier den weicheren „Falls der Wurf …"-Text
-      // verwenden und MARKUP analog zum Initial-Wurf-Hinweis:
-      // grauer Prefix in .adr-fumble-check-result, eingebetteter
-      // .adr-fumble-confirmed-text-Span in rot/fett/kursiv für den
-      // „Kritischer Fehlschlag"-Label. Zeilenumbruch zwischen Prefix und
-      // Label per <br>.
+      // W6-bestätigter Statisten-Patzer ist eindeutig (harter Text); ein
+      // Wildcard-Patzer nur POTENZIELL, weil unbekannt ist, ob es eine
+      // Eigenschaftsprobe war — daher weicher Text im Markup des Initial-Hinweises.
       const isExtraConfirmed = lastDiscarded?.fumbleCheckResult === true;
       if (isExtraConfirmed) {
         hintHTML = `<div class="adr-benny-protected-line adr-benny-protected-fumble">`
@@ -2224,8 +2011,7 @@ function _adrInjectFreeRollHint(li, message) {
     } else {
       hintHTML = `<div class="adr-benny-protected-line">`
         + localizeHint("bennyProtectedHint") + `</div>`;
-      // „Allerdings war eine 1"-Zusatz + Check-Button entfallen, wenn
-      // der GM den Patzer-Check beim Pending bewusst übersprungen hat.
+      // Zusatz und Check-Button entfallen, wenn der GM den Check im Pending übersprungen hat.
       if (cls === "needs-check" && !checkSkipped) {
         hintHTML += `<div class="adr-benny-protected-line adr-benny-protected-extra-one">`
           + game.i18n.localize(`${ADR.ID}.requestRoll.bennyProtectedHintExtraOne`) + `</div>`;
@@ -2246,18 +2032,15 @@ function _adrInjectFreeRollHint(li, message) {
       }
     }
   } else if (f.dieType === "dc") {
-    // Münzwurf — kein Wertvergleich, neuer Wurf gilt immer
     hintHTML = `<div class="adr-benny-protected-line">`
       + localizeHint("bennyCoinHint") + `</div>`;
   } else {
-    // Verbesserung
     hintHTML = `<div class="adr-benny-protected-line">`
       + localizeHint("bennyImprovedHint") + `</div>`;
   }
 
   hintEl.innerHTML = hintHTML;
 
-  // Pending-Auswahl: grüner „Besseres behalten"-Button + „oder" + roter Patzer-Button
   if (renderPendingChoice) {
     const acceptLabel = game.i18n.localize(`${ADR.ID}.requestRoll.keepBetterResultBtn`);
     const orLabel = game.i18n.localize(`${ADR.ID}.requestRoll.orChoice`);
@@ -2265,7 +2048,7 @@ function _adrInjectFreeRollHint(li, message) {
     const line2 = game.i18n.localize(`${ADR.ID}.requestRoll.fumbleCheckBtn2`);
     const isGM = game.user.isGM;
     const notMineCls = isGM ? "" : " adr-not-mine";
-    // Inline-style mit !important nötig (siehe Initial-1-Stelle oben).
+    // Inline !important: das System-CSS für button:hover ist spezifischer.
     const notMineAttrs = isGM
       ? ""
       : ` title="${game.i18n.localize(`${ADR.ID}.requestRoll.chatNoPermission`)}" style="cursor: not-allowed !important"`;
@@ -2278,7 +2061,6 @@ function _adrInjectFreeRollHint(li, message) {
     hintEl.appendChild(choice);
   }
 
-  // Patzer-Check-Button für Discarded-Statisten-1 (Schutz-Pfad ohne Skip)
   if (needsDiscardedCheckBtn && lastDiscarded) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -2296,7 +2078,7 @@ function _adrInjectFreeRollHint(li, message) {
     hintEl.appendChild(btn);
   }
 
-  // Platzieren: nach der letzten Wurfzeile und (ggf.) der Critical-Hinweis-Zeile
+  // Nach der letzten Wurfzeile bzw. der Critical-Hinweis-Zeile platzieren.
   const rows = li.querySelectorAll(".adr-dice-row");
   const lastRow = rows[rows.length - 1];
   let anchor = lastRow;
@@ -2304,11 +2086,8 @@ function _adrInjectFreeRollHint(li, message) {
   if (fcResult) anchor = fcResult;
   if (anchor) anchor.insertAdjacentElement("afterend", hintEl);
 
-  // Auto-Scroll im Pending-Pfad: Hint-Text + zwei Buttons vergrößern die
-  // Nachricht spürbar, Foundry scrollt nach `message.update()` nicht
-  // automatisch nach. Analog zur Initial-Wurf-Patzer-Check-Stelle weiter
-  // oben in renderChatMessageHTML. setTimeout, damit
-  // Layout nach Insert berechnet ist.
+  // Foundry scrollt nach `message.update()` nicht nach; setTimeout, damit das
+  // Layout nach dem Insert berechnet ist.
   if (renderPendingChoice) {
     setTimeout(() => {
       const scrollContainer = li.closest(".chat-scroll");
@@ -2328,10 +2107,13 @@ function _adrInjectFreeRollHint(li, message) {
 
 function _loadHandlebarTemplates() {
   Handlebars.registerHelper("isCoin", v => v === "dc");
+  Handlebars.registerHelper("isFudge", v => v === "df");
   Handlebars.registerHelper("isD100", v => v === "d100");
   Handlebars.registerHelper("isD2",   v => v === "d2");
   Handlebars.registerHelper("eq", (a, b) => a === b);
   Handlebars.registerHelper("gt", (a, b) => a > b);
+  Handlebars.registerHelper("adrDieLabel",
+    sides => `${game.i18n.localize(`${ADR.ID}.requestRoll.diePrefix`)}${sides}`);
   return foundry.applications.handlebars.loadTemplates([
     ADR.DICE_FORM_PATH,
     ADR.REQUEST_ROLL_FORM_PATH,
@@ -2346,32 +2128,17 @@ function _loadHandlebarTemplates() {
 const { ApplicationV2 } = foundry.applications.api;
 
 /**
- * SwadeSettingsForm — Submenu-Fenster für die drei SWADE-spezifischen
- * Spielmechanik-Einstellungen (Wild Die, Patzer-Mechanik, Probenanforderung).
- *
- * Bewusst OHNE HandlebarsApplicationMixin und OHNE ADR-Theme: ein
- * Einstellungs-Untermenü wird aus den Foundry-Spieleinstellungen heraus
- * geöffnet und soll deshalb wie Foundrys eigene Einstellungen aussehen.
- * Der Inhalt wird in `_renderHTML` mit den Standard-Helfern aus
- * `foundry.applications.fields` (createFormGroup/createCheckboxInput)
- * aufgebaut — dadurch native Optik und kein eigenes CSS nötig. Reines
- * ApplicationV2 ist renderbar, sobald `_renderHTML` UND `_replaceHTML`
- * selbst definiert sind.
- *
- * Wird über `game.settings.registerMenu(...)` eingehängt; Foundry instanziiert
- * die Klasse beim Klick auf den Menü-Button selbst mit `new SwadeSettingsForm()`
- * — ohne Argumente, deshalb kein eigener Konstruktor.
- *
- * Die drei verwalteten Settings sind mit `config: false` registriert; dieses
- * Fenster ist die einzige UI dafür. Beim Speichern wird je Key
- * `game.settings.set(...)` aufgerufen — die bestehenden onChange-Handler
- * (enableWildDie, enableRequestRoll) feuern dann automatisch.
+ * Submenu-Fenster für die SWADE-Spielmechanik-Einstellungen (Settings mit
+ * `config: false`; dieses Fenster ist die einzige UI dafür).
+ * Bewusst reines ApplicationV2 ohne HandlebarsApplicationMixin und ADR-Theme:
+ * das Untermenü soll wie Foundrys eigene Einstellungen aussehen, daher die
+ * Standard-Helfer aus `foundry.applications.fields`. Foundry instanziiert die
+ * Klasse per registerMenu ohne Argumente — kein eigener Konstruktor.
  */
 class SwadeSettingsForm extends ApplicationV2 {
 
-  /** Die drei verwalteten SWADE-Setting-Keys, in Anzeigereihenfolge. */
+  /** In Anzeigereihenfolge; die Wild-Die-Schaltfläche liegt im Untermenü „Angezeigte Schaltflächen". */
   static SETTING_KEYS = [
-    ADR.CONFIG_WILD_DIE,
     ADR.CONFIG_HIGHLIGHT_ONES,
     ADR.CONFIG_REQUEST_ROLL,
   ];
@@ -2394,27 +2161,23 @@ class SwadeSettingsForm extends ApplicationV2 {
     return game.i18n.localize(`${ADR.ID}.swadeSettings.windowTitle`);
   }
 
-  /* -------------------------------------------------------------- */
-  /*  Rendering — Standard-Foundry-form-groups (kein eigenes CSS)     */
-  /* -------------------------------------------------------------- */
-
-  /**
-   * Baut den Fensterinhalt mit Foundrys Standard-Formularhelfern auf:
-   * je Setting eine `form-group` (Checkbox + Name + Hint), darunter ein
-   * Speichern-Button im Standard-Footer. Rückgabewert geht an `_replaceHTML`.
-   */
   async _renderHTML(_context, _options) {
     const { createCheckboxInput, createFormGroup } = foundry.applications.fields;
 
     const root = document.createElement("div");
     root.className = "adr-swade-settings standard-form";
 
-    // Je Setting eine Standard-form-group (Checkbox + Name + Hint)
+    const isSwade = game.system.id === "swade";
+    if (!isSwade) root.append(this._buildWarning());
+
+    // Probenanforderung nur auf SWADE, sonst ausgegraut und aus.
     for (const key of SwadeSettingsForm.SETTING_KEYS) {
+      const locked = !isSwade && key === ADR.CONFIG_REQUEST_ROLL;
       const input = createCheckboxInput({
         name: key,
-        value: !!game.settings.get(ADR.ID, key),
+        value: !locked && !!game.settings.get(ADR.ID, key),
       });
+      if (locked) input.disabled = true;
       const group = createFormGroup({
         input,
         label: game.i18n.localize(`${ADR.ID}.settings.${key}.name`),
@@ -2423,8 +2186,7 @@ class SwadeSettingsForm extends ApplicationV2 {
       root.append(group);
     }
 
-    // Speichern-Button im Standard-Footer (speichert + schließt;
-    // das native Schließen-X verwirft)
+    // Speichern schließt; das native Schließen-X verwirft.
     const footer = document.createElement("footer");
     footer.className = "form-footer";
 
@@ -2444,21 +2206,35 @@ class SwadeSettingsForm extends ApplicationV2 {
     return root;
   }
 
-  /** Fügt das von `_renderHTML` gebaute Element in den Fensterinhalt ein. */
+  /** Warnhinweis für Fremdsysteme. */
+  _buildWarning() {
+    const wrap = document.createElement("div");
+    wrap.className = "adr-swade-warning";
+
+    const p = document.createElement("p");
+    const label = document.createElement("strong");
+    label.textContent = game.i18n.localize(`${ADR.ID}.swadeSettings.warningLabel`);
+    p.append(label, " ");
+
+    const text = game.i18n.localize(`${ADR.ID}.swadeSettings.warningText`);
+    const [before, after] = text.split("{system}");
+    const em = document.createElement("em");
+    em.textContent = game.i18n.localize(`${ADR.ID}.swadeSettings.warningSystem`);
+    p.append(before ?? "", em, after ?? "");
+
+    wrap.append(p, document.createElement("hr"));
+    return wrap;
+  }
+
   _replaceHTML(result, content, _options) {
     content.replaceChildren(result);
   }
-
-  /* -------------------------------------------------------------- */
-  /*  Event-Handler (Event-Delegation auf this.element)              */
-  /* -------------------------------------------------------------- */
 
   _onFirstRender(context, options) {
     super._onFirstRender?.(context, options);
     const root = this.element;
     if (!root) return;
 
-    // Klick-Delegation für den Speichern-Button
     root.addEventListener("click", (ev) => {
       if (ev.target.closest("[data-action='adr-swade-settings-save']")) {
         this._onSave();
@@ -2466,15 +2242,7 @@ class SwadeSettingsForm extends ApplicationV2 {
     });
   }
 
-  /* -------------------------------------------------------------- */
-  /*  Speichern                                                       */
-  /* -------------------------------------------------------------- */
-
-  /**
-   * Liest die drei Checkboxen aus und schreibt nur tatsächlich geänderte
-   * Werte per `game.settings.set(...)` zurück (damit onChange-Handler nicht
-   * unnötig feuern). Schließt das Fenster danach.
-   */
+  /** Schreibt nur geänderte Werte, damit onChange-Handler nicht unnötig feuern. */
   async _onSave() {
     const root = this.element;
     if (!root) return;
@@ -2482,7 +2250,7 @@ class SwadeSettingsForm extends ApplicationV2 {
     for (const key of SwadeSettingsForm.SETTING_KEYS) {
       const checkbox = root.querySelector(`input[type="checkbox"][name="${key}"]`);
       if (!checkbox) continue;
-      const newValue = checkbox.checked;
+      const newValue = checkbox.disabled ? false : checkbox.checked;
       if (game.settings.get(ADR.ID, key) !== newValue) {
         await game.settings.set(ADR.ID, key, newValue);
       }
@@ -2493,38 +2261,255 @@ class SwadeSettingsForm extends ApplicationV2 {
 }
 
 /* ================================================================ */
+/*  Angezeigte Würfeltypen: Submenu-Fenster (registerMenu)          */
+/* ================================================================ */
+
+/** Submenu-Fenster für `diceTypes` (angebotene Würfelzeilen); Aufbau wie SwadeSettingsForm. */
+class DiceTypesForm extends ApplicationV2 {
+
+  static DEFAULT_OPTIONS = {
+    id: "adr-dice-types",
+    classes: ["adr-dice-types-window"],
+    window: {
+      frame: true,
+      positioned: true,
+      title: "",
+      resizable: false,
+    },
+    position: {
+      width: 360,
+    },
+  };
+
+  get title() {
+    return game.i18n.localize(`${ADR.ID}.diceTypes.windowTitle`);
+  }
+
+  async _renderHTML(_context, _options) {
+    const { createCheckboxInput } = foundry.applications.fields;
+    const current = game.settings.get(ADR.ID, ADR.CONFIG_DICE_TYPES) ?? {};
+    const defaults = adrDiceTypesDefault();
+
+    const root = document.createElement("div");
+    root.className = "adr-dice-types standard-form";
+
+    const intro = document.createElement("p");
+    intro.className = "adr-dice-types-intro";
+    intro.textContent = game.i18n.localize(`${ADR.ID}.diceTypes.intro`);
+    root.append(intro, document.createElement("hr"));
+
+    const list = document.createElement("div");
+    list.className = "adr-dice-types-list";
+    root.append(list);
+
+    for (const type of ADR.DICE_TYPES) {
+      const input = createCheckboxInput({
+        name: type,
+        value: !!(current[type] ?? defaults[type]),
+      });
+      const row = document.createElement("label");
+      row.className = "adr-dice-types-row";
+      const text = document.createElement("span");
+      text.textContent = adrDieTypeLabel(type);
+      row.append(input, text);
+      list.append(row);
+    }
+
+    const footer = document.createElement("footer");
+    footer.className = "form-footer";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.dataset.action = "adr-dice-types-save";
+    const icon = document.createElement("i");
+    icon.className = "fa-solid fa-floppy-disk";
+    saveBtn.append(icon, document.createTextNode(
+      " " + game.i18n.localize(`${ADR.ID}.swadeSettings.save`)
+    ));
+    footer.append(saveBtn);
+    root.append(footer);
+    return root;
+  }
+
+  _replaceHTML(result, content, _options) {
+    content.replaceChildren(result);
+  }
+
+  _onFirstRender(context, options) {
+    super._onFirstRender?.(context, options);
+    this.element?.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-action='adr-dice-types-save']")) this._onSave();
+    });
+  }
+
+  async _onSave() {
+    const root = this.element;
+    if (!root) return;
+    const value = {};
+    for (const type of ADR.DICE_TYPES) {
+      value[type] = !!root.querySelector(`input[type="checkbox"][name="${type}"]`)?.checked;
+    }
+    await game.settings.set(ADR.ID, ADR.CONFIG_DICE_TYPES, value);
+    this.close();
+  }
+}
+
+/* ================================================================ */
+/*  Angezeigte Schaltflächen: Submenu-Fenster (registerMenu)        */
+/* ================================================================ */
+
+/**
+ * Submenu-Fenster für die Schaltflächen des Würfelfensters (Settings mit
+ * `config: false`; einzige UI dafür). Settings mit `choices` als Auswahlliste.
+ */
+class ButtonsSettingsForm extends ApplicationV2 {
+
+  /** Allgemeine Schaltflächen (für jedes Spielsystem). */
+  static SETTING_KEYS = [
+    ADR.CONFIG_HIDDEN_ROLLS,
+    ADR.CONFIG_EXPLODING_MODE,
+    ADR.CONFIG_EXPLODING_DEFAULT,
+    ADR.CONFIG_MODIFIERS,
+    ADR.CONFIG_EXTRA_MODIFIERS,
+    "enableFateRollButton",
+  ];
+
+  /** Unterpunkte, eingerückt unter ihrer jeweiligen Hauptschaltfläche. */
+  static SUB_SETTING_KEYS = [
+    ADR.CONFIG_EXPLODING_DEFAULT,
+    ADR.CONFIG_EXTRA_MODIFIERS,
+  ];
+
+  /** Systemspezifische Schaltflächen (SWADE, Call of Cthulhu, D&D) unter einer Trennlinie. */
+  static SYSTEM_SETTING_KEYS = [
+    ADR.CONFIG_WILD_DIE,
+    ADR.CONFIG_CTHULHU_DICE,
+    ADR.CONFIG_KEEP_DICE,
+  ];
+
+  static DEFAULT_OPTIONS = {
+    id: "adr-buttons-settings",
+    classes: ["adr-buttons-settings-window"],
+    window: {
+      frame: true,
+      positioned: true,
+      title: "",
+      resizable: false,
+    },
+    position: {
+      width: 760,
+    },
+  };
+
+  get title() {
+    return game.i18n.localize(`${ADR.ID}.buttons.windowTitle`);
+  }
+
+  async _renderHTML(_context, _options) {
+    const { createCheckboxInput, createSelectInput, createFormGroup } = foundry.applications.fields;
+
+    const root = document.createElement("div");
+    root.className = "adr-buttons-settings standard-form";
+
+    const addGroup = (key) => {
+      const value = game.settings.get(ADR.ID, key);
+      const choices = game.settings.settings.get(`${ADR.ID}.${key}`)?.choices;
+      const input = choices
+        ? createSelectInput({
+            name: key,
+            value,
+            options: Object.entries(choices).map(([v, l]) => ({ value: v, label: game.i18n.localize(l) })),
+          })
+        : createCheckboxInput({ name: key, value: !!value });
+      const group = createFormGroup({
+        input,
+        label: game.i18n.localize(`${ADR.ID}.settings.${key}.name`),
+        hint: game.i18n.localize(`${ADR.ID}.settings.${key}.hint`),
+      });
+      if (ButtonsSettingsForm.SUB_SETTING_KEYS.includes(key)) group.classList.add("adr-sub-setting");
+      root.append(group);
+    };
+
+    ButtonsSettingsForm.SETTING_KEYS.forEach(addGroup);
+
+    root.append(document.createElement("hr"));
+    const note = document.createElement("p");
+    note.className = "adr-buttons-system-note";
+    note.textContent = game.i18n.localize(`${ADR.ID}.buttons.systemNote`);
+    root.append(note);
+    ButtonsSettingsForm.SYSTEM_SETTING_KEYS.forEach(addGroup);
+
+    const footer = document.createElement("footer");
+    footer.className = "form-footer";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.dataset.action = "adr-buttons-settings-save";
+    const icon = document.createElement("i");
+    icon.className = "fa-solid fa-floppy-disk";
+    saveBtn.append(icon, document.createTextNode(
+      " " + game.i18n.localize(`${ADR.ID}.swadeSettings.save`)
+    ));
+    footer.append(saveBtn);
+    root.append(footer);
+    return root;
+  }
+
+  _replaceHTML(result, content, _options) {
+    content.replaceChildren(result);
+  }
+
+  _onFirstRender(context, options) {
+    super._onFirstRender?.(context, options);
+    this.element?.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-action='adr-buttons-settings-save']")) this._onSave();
+    });
+  }
+
+  async _onSave() {
+    const root = this.element;
+    if (!root) return;
+    for (const key of [...ButtonsSettingsForm.SETTING_KEYS, ...ButtonsSettingsForm.SYSTEM_SETTING_KEYS]) {
+      const el = root.querySelector(`[name="${key}"]`);
+      if (!el) continue;
+      const newValue = el.type === "checkbox" ? el.checked : el.value;
+      if (game.settings.get(ADR.ID, key) !== newValue) {
+        await game.settings.set(ADR.ID, key, newValue);
+      }
+    }
+    this.close();
+  }
+}
+
+/* ================================================================ */
 /*  Game Settings                                                   */
 /* ================================================================ */
 
 function _registerGameSettings() {
-  // Drei Settings sind ausschließlich SWADE-Funktionen (Wild Die,
-  // Patzer-Mechanik, Probenanforderung). Sie sind `config: false` — also
-  // nie direkt im Hauptpanel der Spieleinstellungen — und werden auf dem
-  // SWADE-System über das Submenu `swadeSettings` (SwadeSettingsForm,
-  // siehe oben) zugänglich gemacht. Auf Fremdsystemen weder Menü noch
-  // Settings sichtbar, Default deaktiviert.
+  // SWADE-Settings (Patzer-Mechanik, Probenanforderung, Wild Die) sind
+  // `config: false` und nur über Submenüs erreichbar; per Default nur auf SWADE aktiv.
   const isSwade = game.system.id === "swade";
 
-  // Chat-Design (Dropdown): Stil der Würfelergebnis-Darstellung im Chat.
-  // "fantasy" → klassische ADR-Optik, "modern" → SciFi-Optik (.scifi-
-  // Klasse), "standard" → generische Foundry-Würfelkarte ohne ADR-Grafik.
+  // name/hint/choices als ROHE i18n-Keys: im init-Hook sind die Modul-
+  // Übersetzungen noch nicht geladen (erst ab i18nInit), localize lieferte nur
+  // den Key. Foundrys SettingsConfig lokalisiert beim Rendern selbst.
+
+  // "standard" = generische Foundry-Würfelkarte ohne ADR-Render.
   game.settings.register(ADR.ID, "chatDesign", {
-    name: game.i18n.localize("argas-dice-roller.settings.chatDesign.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.chatDesign.hint"),
+    name: "argas-dice-roller.settings.chatDesign.name",
+    hint: "argas-dice-roller.settings.chatDesign.hint",
     scope: "world",
     config: true,
     default: "fantasy",
     type: String,
     choices: {
-      fantasy: game.i18n.localize("argas-dice-roller.settings.chatDesign.choices.fantasy"),
-      modern: game.i18n.localize("argas-dice-roller.settings.chatDesign.choices.modern"),
-      standard: game.i18n.localize("argas-dice-roller.settings.chatDesign.choices.standard")
+      fantasy: "argas-dice-roller.settings.chatDesign.choices.fantasy",
+      modern: "argas-dice-roller.settings.chatDesign.choices.modern",
+      standard: "argas-dice-roller.settings.chatDesign.choices.standard"
     }
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_CLOSE_FORM, {
-    name: game.i18n.localize("argas-dice-roller.settings.closeFormOnRoll.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.closeFormOnRoll.hint"),
+    name: "argas-dice-roller.settings.closeFormOnRoll.name",
+    hint: "argas-dice-roller.settings.closeFormOnRoll.hint",
     scope: "client",
     config: true,
     default: false,
@@ -2533,81 +2518,106 @@ function _registerGameSettings() {
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_HIDDEN_ROLLS, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableHiddenRolls.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableHiddenRolls.hint"),
+    name: "argas-dice-roller.settings.enableHiddenRolls.name",
+    hint: "argas-dice-roller.settings.enableHiddenRolls.hint",
     scope: "world",
-    config: true,
+    config: false,
     default: true,
     type: Boolean,
     onChange: v => _updateDiceForm(ADR.CONFIG_HIDDEN_ROLLS, v)
   });
 
-  // Dropdown-Steuerung des Exploding-Buttons: bestimmt Sichtbarkeit
-  // ("off" = ausgeblendet) und Explosionsart ("multi" = rekursiv,
-  // "once" = einmalig). Alleinige Quelle der Wahrheit für die
-  // Explosionsmechanik.
+  // Alleinige Quelle der Wahrheit für die Explosionsmechanik ("off" blendet den Button aus).
   game.settings.register(ADR.ID, ADR.CONFIG_EXPLODING_MODE, {
-    name: game.i18n.localize("argas-dice-roller.settings.explodingMode.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.explodingMode.hint"),
+    name: "argas-dice-roller.settings.explodingMode.name",
+    hint: "argas-dice-roller.settings.explodingMode.hint",
     scope: "world",
-    config: true,
+    config: false,
     default: "multi",
     type: String,
     choices: {
-      multi: game.i18n.localize("argas-dice-roller.settings.explodingMode.choices.multi"),
-      once:  game.i18n.localize("argas-dice-roller.settings.explodingMode.choices.once"),
-      off:   game.i18n.localize("argas-dice-roller.settings.explodingMode.choices.off")
+      multi: "argas-dice-roller.settings.explodingMode.choices.multi",
+      once:  "argas-dice-roller.settings.explodingMode.choices.once",
+      off:   "argas-dice-roller.settings.explodingMode.choices.off"
     },
     onChange: v => _updateDiceForm(ADR.CONFIG_EXPLODING_MODE, v)
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_EXPLODING_DEFAULT, {
-    name: game.i18n.localize("argas-dice-roller.settings.explodingDefault.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.explodingDefault.hint"),
-    scope: "client",
-    config: true,
+    name: "argas-dice-roller.settings.explodingDefault.name",
+    hint: "argas-dice-roller.settings.explodingDefault.hint",
+    scope: "world",
+    config: false,
     default: false,
     type: Boolean,
     onChange: v => _updateDiceForm(ADR.CONFIG_EXPLODING_DEFAULT, v)
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_MODIFIERS, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableModifiers.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableModifiers.hint"),
+    name: "argas-dice-roller.settings.enableModifiers.name",
+    hint: "argas-dice-roller.settings.enableModifiers.hint",
     scope: "world",
-    config: true,
+    config: false,
     default: true,
     type: Boolean,
     onChange: v => _updateDiceForm(ADR.CONFIG_MODIFIERS, v)
   });
 
-  game.settings.register(ADR.ID, "enableFateRollButton", {
-    name: game.i18n.localize("argas-dice-roller.settings.enableFateRollButton.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableFateRollButton.hint"),
+  game.settings.register(ADR.ID, ADR.CONFIG_EXTRA_MODIFIERS, {
+    name: "argas-dice-roller.settings.enableExtraModifiers.name",
+    hint: "argas-dice-roller.settings.enableExtraModifiers.hint",
     scope: "world",
-    config: true,
+    config: false,
+    default: false,
+    type: Boolean,
+    onChange: v => _updateDiceForm(ADR.CONFIG_EXTRA_MODIFIERS, v)
+  });
+
+  // „Höchster"/„Niedrigster" (Vorteil/Nachteil): Default systemabhängig.
+  game.settings.register(ADR.ID, ADR.CONFIG_KEEP_DICE, {
+    name: "argas-dice-roller.settings.enableKeepDice.name",
+    hint: "argas-dice-roller.settings.enableKeepDice.hint",
+    scope: "world",
+    config: false,
+    default: ADR.KEEP_DICE_SYSTEMS.includes(game.system.id),
+    type: Boolean,
+    onChange: v => _updateDiceForm(ADR.CONFIG_KEEP_DICE, v)
+  });
+
+  game.settings.register(ADR.ID, ADR.CONFIG_CTHULHU_DICE, {
+    name: "argas-dice-roller.settings.enableCthulhuDice.name",
+    hint: "argas-dice-roller.settings.enableCthulhuDice.hint",
+    scope: "world",
+    config: false,
+    default: ADR.CTHULHU_DICE_SYSTEMS.includes(game.system.id),
+    type: Boolean,
+    onChange: v => _updateDiceForm(ADR.CONFIG_CTHULHU_DICE, v)
+  });
+
+  game.settings.register(ADR.ID, "enableFateRollButton", {
+    name: "argas-dice-roller.settings.enableFateRollButton.name",
+    hint: "argas-dice-roller.settings.enableFateRollButton.hint",
+    scope: "world",
+    config: false,
     default: true,
     type: Boolean,
     onChange: () => _updateDiceForm("enableFateRollButton", null)
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_MAXDICE_COUNT, {
-    name: game.i18n.localize("argas-dice-roller.settings.maxDiceCount.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.maxDiceCount.hint"),
+    name: "argas-dice-roller.settings.maxDiceCount.name",
+    hint: "argas-dice-roller.settings.maxDiceCount.hint",
     scope: "client",
     config: true,
     default: 6,
     type: Number,
     range: { min: 1, max: 30, step: 1 },
-    onChange: (v) => {
-      _updateDiceForm(ADR.CONFIG_MAXDICE_COUNT, v);
-      ADR_confirmReload();
-    }
+    onChange: (v) => _updateDiceForm(ADR.CONFIG_MAXDICE_COUNT, v)
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_1ST_COLUMN, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableFirstColumn.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableFirstColumn.hint"),
+    name: "argas-dice-roller.settings.enableFirstColumn.name",
+    hint: "argas-dice-roller.settings.enableFirstColumn.hint",
     scope: "client",
     config: true,
     default: true,
@@ -2615,39 +2625,35 @@ function _registerGameSettings() {
     onChange: v => _updateDiceForm(ADR.CONFIG_1ST_COLUMN, v)
   });
 
-  game.settings.register(ADR.ID, ADR.CONFIG_COINS, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableCoins.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableCoins.hint"),
-    scope: "client",
-    config: true,
-    default: true,
-    type: Boolean,
-    onChange: v => _updateDiceForm(ADR.CONFIG_COINS, v)
+  game.settings.register(ADR.ID, ADR.CONFIG_DICE_TYPES, {
+    scope: "world",
+    config: false,
+    default: adrDiceTypesDefault(),
+    type: Object,
+    onChange: v => _updateDiceForm(ADR.CONFIG_DICE_TYPES, v)
   });
 
-  game.settings.register(ADR.ID, ADR.CONFIG_D2, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableD2Rolls.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableD2Rolls.hint"),
-    scope: "client",
-    config: true,
-    default: false,
-    type: Boolean,
-    onChange: v => _updateDiceForm(ADR.CONFIG_D2, v)
+  game.settings.registerMenu(ADR.ID, "diceTypes", {
+    name: `${ADR.ID}.diceTypes.menuName`,
+    hint: `${ADR.ID}.diceTypes.menuHint`,
+    label: `${ADR.ID}.diceTypes.menuLabel`,
+    icon: "fa-solid fa-dice-d20",
+    type: DiceTypesForm,
+    restricted: true,
   });
 
-  game.settings.register(ADR.ID, ADR.CONFIG_D100, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableD100Rolls.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableD100Rolls.hint"),
-    scope: "client",
-    config: true,
-    default: true,
-    type: Boolean,
-    onChange: v => _updateDiceForm(ADR.CONFIG_D100, v)
+  game.settings.registerMenu(ADR.ID, "buttons", {
+    name: `${ADR.ID}.buttons.menuName`,
+    hint: `${ADR.ID}.buttons.menuHint`,
+    label: `${ADR.ID}.buttons.menuLabel`,
+    icon: "fa-solid fa-toggle-on",
+    type: ButtonsSettingsForm,
+    restricted: true,
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_WILD_DIE, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableWildDie.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableWildDie.hint"),
+    name: "argas-dice-roller.settings.enableWildDie.name",
+    hint: "argas-dice-roller.settings.enableWildDie.hint",
     scope: "world",
     config: false,
     default: isSwade,
@@ -2656,8 +2662,8 @@ function _registerGameSettings() {
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_HIGHLIGHT_ONES, {
-    name: game.i18n.localize("argas-dice-roller.settings.highlightNaturalOnes.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.highlightNaturalOnes.hint"),
+    name: "argas-dice-roller.settings.highlightNaturalOnes.name",
+    hint: "argas-dice-roller.settings.highlightNaturalOnes.hint",
     scope: "world",
     config: false,
     default: isSwade,
@@ -2665,8 +2671,8 @@ function _registerGameSettings() {
   });
 
   game.settings.register(ADR.ID, ADR.CONFIG_REQUEST_ROLL, {
-    name: game.i18n.localize("argas-dice-roller.settings.enableRequestRoll.name"),
-    hint: game.i18n.localize("argas-dice-roller.settings.enableRequestRoll.hint"),
+    name: "argas-dice-roller.settings.enableRequestRoll.name",
+    hint: "argas-dice-roller.settings.enableRequestRoll.hint",
     scope: "world",
     config: false,
     default: isSwade,
@@ -2674,14 +2680,13 @@ function _registerGameSettings() {
     onChange: () => _updateDiceForm(ADR.CONFIG_REQUEST_ROLL, null)
   });
 
-  // SWADE-Submenu: bündelt die drei Settings oben hinter einem eigenen
-  // Eintrag mit Button in den Spieleinstellungen. Nur auf dem SWADE-System
-  // registriert — sonst gäbe es auf Fremdsystemen einen leeren Menüeintrag.
-  // `restricted: true` → nur Spielleiter (entspricht „nur SL").
-  if (isSwade) {
+  // SWADE-Submenu nur auf Systemen mit SWADE-Mechaniken — sonst wäre der
+  // Menüeintrag funktionslos.
+  if (adrSwadeMechanicsOffered()) {
     game.settings.registerMenu(ADR.ID, "swadeSettings", {
-      name: game.i18n.localize(`${ADR.ID}.swadeSettings.menuName`),
-      label: game.i18n.localize(`${ADR.ID}.swadeSettings.menuLabel`),
+      name: `${ADR.ID}.swadeSettings.menuName`,
+      hint: `${ADR.ID}.swadeSettings.menuHint`,
+      label: `${ADR.ID}.swadeSettings.menuLabel`,
       icon: "fa-solid fa-dice",
       type: SwadeSettingsForm,
       restricted: true,
@@ -2708,54 +2713,29 @@ function _updateDiceForm(key, value) {
       break;
     case ADR.CONFIG_WILD_DIE: globalDiceForm.showWildToggle = value; break;
     case ADR.CONFIG_MODIFIERS: globalDiceForm.showModifiers = value; break;
+    case ADR.CONFIG_EXTRA_MODIFIERS:
+      globalDiceForm.showExtraModifiers = value;
+      // Gewählte ±10/±20 dürfen nicht unsichtbar in der Summe bleiben; eine
+      // händische Eingabe (modifierLocked) bleibt unangetastet.
+      if (!value && !globalDiceForm.modifierLocked) {
+        globalDiceForm.modifiers = globalDiceForm.modifiers.filter(m => Math.abs(m) < 10);
+        globalDiceForm.manualModifier = globalDiceForm.modifiers.reduce((a, b) => a + b, 0);
+      }
+      break;
+    case ADR.CONFIG_KEEP_DICE:
+      globalDiceForm.showKeepToggle = value;
+      if (!value) globalDiceForm.keepMode = null;
+      break;
+    case ADR.CONFIG_CTHULHU_DICE:
+      globalDiceForm.showCthulhuToggle = value;
+      if (!value) { globalDiceForm.cthulhuMode = null; globalDiceForm.cthulhuCount = 1; }
+      break;
     case ADR.CONFIG_1ST_COLUMN: globalDiceForm.enableFirstColumn = value; break;
     case ADR.CONFIG_CLOSE_FORM: globalDiceForm.closeFormOnRoll = value; break;
-    case ADR.CONFIG_COINS: globalDiceForm.enableCoins = value; break;
-    case ADR.CONFIG_D2: globalDiceForm.enableD2 = value; break;
-    case ADR.CONFIG_D100: globalDiceForm.enableD100 = value; break;
+    case ADR.CONFIG_DICE_TYPES: globalDiceForm.diceTypes = value; break;
   }
-  globalDiceForm.render(true);
+  // Nur ein OFFENES Fenster neu rendern — render(true) würde ein geschlossenes
+  // Würfelfenster wieder öffnen (bei World-Settings auf allen Clients).
+  if (globalDiceForm.rendered) globalDiceForm.render(true);
 }
 
-/** ADR: optionaler Reload nach Einstellungsänderung (lokalisiert)
- *
- * Hintergrund Z-Index: Der Reload-Dialog wird typischerweise getriggert,
- * während das ADR-Würfelfenster offen ist (Setting-Change passiert oft
- * direkt aus dem Workflow heraus). ApplicationV2 vergibt Z-Indices auf
- * Basis der Fokus-Reihenfolge — wenn das Würfelfenster zuletzt fokussiert
- * war, kann der neu geöffnete DialogV2 darunter landen und unsichtbar sein.
- *
- * Fix: Dialog-Instanz explizit erzeugen und nach dem Render einen
- * `bringToTop()`-Call ausführen. So liegt der Reload-Dialog garantiert
- * über dem Würfelfenster.
- */
-function ADR_confirmReload() {
-  const title   = game.i18n.localize(`${ADR.ID}.dialogs.reload.title`);
-  const content = `<p>${game.i18n.localize(`${ADR.ID}.dialogs.reload.content`)}</p>`;
-
-  const dlg = new foundry.applications.api.DialogV2({
-    window: { title },
-    content,
-    buttons: [
-      {
-        action: "yes",
-        label: game.i18n.localize("Yes"),
-        default: true,
-        callback: () => window.location.reload()
-      },
-      {
-        action: "no",
-        label: game.i18n.localize("No"),
-        callback: () => {}
-      }
-    ],
-    rejectClose: false
-  });
-
-  const renderPromise = dlg.render({ force: true });
-  // bringToTop nach Render — defensiv, falls API in Major-Versionen wechselt
-  renderPromise.then(() => {
-    try { dlg.bringToTop?.(); } catch (e) { /* */ }
-  });
-  return renderPromise;
-}

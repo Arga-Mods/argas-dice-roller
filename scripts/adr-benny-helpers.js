@@ -25,10 +25,8 @@ import { ADR } from "./adr-constants.js";
  * Akteur-Modus. Bei Akteur-Modus muss speaker.actor existieren, sonst
  * null (kein Reroll-Ziel).
  *
- * NSC-Sonderfall: Ein Akteur ohne Player-Owner (hasPlayerOwner === false) hat
- * keine eigenen Bennys; in dem Fall wird das Subjekt zum GM-User umgeleitet.
- * Familiars/Begleiter eines Spielers haben einen Player-Owner und bleiben
- * im Akteur-Modus (Spieler-Benny).
+ * NSC-Sonderfall: Hat ein NSC keine Bennys, zahlt der klickende SL aus seinen
+ * eigenen (siehe _gmPaysForNPC); Spieler können nur Akteur-Bennys ausgeben.
  */
 export function freeRollSubject(message) {
   const speaker = message.speaker || {};
@@ -42,30 +40,31 @@ export function freeRollSubject(message) {
   if (!speaker.actor) return null;
   const actor = game.actors.get(speaker.actor);
   if (!actor) return null;
-  // NSC-Akteur ohne Player-Owner → GM-Bennys nutzen (analog Probenanforderung)
-  if (!actor.hasPlayerOwner) {
-    const gmUser = authorIsGM ? author : game.user;
-    return { kind: "gm", user: gmUser, name: gmUser?.name || "GM", forNPC: true, npcName: actor.name };
+  if (_gmPaysForNPC(actor)) {
+    return { kind: "gm", user: game.user, name: game.user?.name || "GM", forNPC: true, npcName: actor.name };
   }
   return { kind: "actor", actor, name: actor.name };
 }
 
 /**
- * Subjekt für Probenanforderung aus Entry + aufgelöstem Akteur.
- *
- * NSC → GM-Subjekt (Bennies des aktuell klickenden GM-Users).
- * SC  → Akteur-Subjekt (Bennies des Akteurs).
- *
- * Hinweis: Bei NSCs ist der aktive Benutzer faktisch immer der GM, weil nur
- * der GM den Reroll-Button für NSCs klicken kann (Berechtigungsfilter läuft
- * vorher in der UI-Schicht).
+ * Bennys zahlt zuerst der Akteur selbst. Nur ein NSC ohne Bennys wird vom
+ * klickenden SL bezahlt; für Charaktere springt der SL nie ein.
+ */
+function _gmPaysForNPC(actor) {
+  if (!game.user?.isGM) return false;
+  if (actor.type === "character") return false;
+  return Number(actor.system?.bennies?.value ?? 0) <= 0;
+}
+
+/**
+ * Subjekt für Probenanforderung aus Entry + aufgelöstem Akteur: der Akteur
+ * selbst, oder der klickende SL, wenn ein NSC keine Bennys hat (siehe
+ * _gmPaysForNPC). `isNPC` dient nur als Rückfall, wenn der Akteur fehlt.
  */
 export function requestRollSubject(actor, isNPC) {
-  if (isNPC) {
-    const gmUser = game.user;
-    return { kind: "gm", user: gmUser, name: gmUser?.name || "GM" };
-  }
-  if (!actor) return null;
+  const gmSubject = { kind: "gm", user: game.user, name: game.user?.name || "GM" };
+  if (!actor) return isNPC ? gmSubject : null;
+  if (_gmPaysForNPC(actor)) return gmSubject;
   return { kind: "actor", actor, name: actor.name };
 }
 
@@ -95,13 +94,16 @@ export function subjectBennies(subject) {
 export async function subjectSpendBenny(subject) {
   if (!subject) return false;
   if (subject.kind === "actor") {
-    await subject.actor.spendBenny();
-    return true;
+    // SWADE liefert false, wenn keine Bennys mehr da sind (Race zwischen
+    // Vorab-Check und Abzug) — nicht pauschal true melden.
+    const result = await subject.actor.spendBenny();
+    return result !== false;
   }
   if (subject.kind === "gm") {
     if (typeof subject.user.spendBenny === "function") {
-      await subject.user.spendBenny();
-      return true;
+      // SWADE liefert auch hier false bei 0 Bennys (analog Akteur-Zweig)
+      const result = await subject.user.spendBenny();
+      return result !== false;
     }
     // Fallback: Flag direkt manipulieren (ältere SWADE-Versionen)
     const cur = Number(subject.user.getFlag("swade", "bennies") ?? 0);
@@ -113,13 +115,68 @@ export async function subjectSpendBenny(subject) {
 }
 
 /**
+ * Benny zurückerstatten — Gegenstück zu subjectSpendBenny für Abbruchpfade
+ * (Wurf-Dialog abgebrochen, Wurf-Fehler, Hook-Abbruch). Ohne Rückerstattung
+ * wäre der Benny verbraucht, obwohl kein Reroll stattgefunden hat.
+ * Nutzt die SWADE-API (getBenny) wo vorhanden, sonst Direkt-Update analog
+ * zum Spend-Fallback.
+ */
+export async function subjectRefundBenny(subject) {
+  if (!subject) return;
+  try {
+    if (subject.kind === "actor") {
+      if (typeof subject.actor.getBenny === "function") {
+        await subject.actor.getBenny();
+      } else {
+        const cur = Number(subject.actor.system?.bennies?.value ?? 0);
+        await subject.actor.update({ "system.bennies.value": cur + 1 });
+      }
+      return;
+    }
+    if (subject.kind === "gm") {
+      if (typeof subject.user.getBenny === "function") {
+        await subject.user.getBenny();
+      } else {
+        const cur = Number(subject.user.getFlag("swade", "bennies") ?? 0);
+        await subject.user.setFlag("swade", "bennies", cur + 1);
+      }
+    }
+  } catch (err) {
+    console.error("argas-dice-roller | Benny-Rückerstattung fehlgeschlagen:", err);
+  }
+}
+
+/**
+ * Prüft, ob die Aktion beim GM ankommen kann: Spieler-Ergebnisse werden per
+ * Socket an den GM-Client geschickt, der sie als Einziger in die Nachricht
+ * schreibt. Ist kein GM verbunden, verpufft der Emit kommentarlos und das
+ * Ergebnis geht beim nächsten Re-Render verloren — deshalb hier vorab
+ * abbrechen und den Spieler warnen. Für GMs immer true.
+ */
+export function requireActiveGM() {
+  if (game.user.isGM) return true;
+  if (game.users.activeGM) return true;
+  ui.notifications.warn(game.i18n.localize(`${ADR.ID}.requestRoll.warn.noActiveGM`));
+  return false;
+}
+
+/**
  * Darf der aktuelle User den Reroll-Klick auslösen?
  *   – Akteur-Subjekt: Owner-Berechtigung am Akteur (Spieler-Owner oder GM).
  *   – GM-Subjekt:     nur der GM-User selbst (seine eigenen Bennies).
+ *
+ * Optional `message`: Wird der Reroll direkt per message.update() geschrieben
+ * (freier Wurf — KEIN Socket-Pfad), muss der Klicker die Nachricht auch
+ * ändern dürfen (Autor oder GM). Ein Akteur-Mitbesitzer, der nicht Autor
+ * ist, würde sonst erst den Benny verlieren und dann am Update scheitern.
  */
-export function subjectCanClick(subject) {
+export function subjectCanClick(subject, message = null) {
   if (!subject) return false;
-  if (subject.kind === "actor") return !!subject.actor.isOwner;
+  if (subject.kind === "actor") {
+    if (!subject.actor.isOwner) return false;
+    if (message && !game.user.isGM && !message.canUserModify(game.user, "update")) return false;
+    return true;
+  }
   if (subject.kind === "gm") return game.user.id === subject.user.id;
   return false;
 }
