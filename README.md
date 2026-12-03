@@ -224,13 +224,7 @@ https://foundryvtt.com/packages/argas-dice-roller
 
 ---
 
-## My Other Modules
-If you like ***Arga's Dice Roller***, feel free to check out my other modules as well:
-
-* **[Arga's Day-Night Slider](https://github.com/Arga-Mods/argas-day-night-slider)** – A slider for a smooth day/night transition in your scenes.
-* **[Arga's Benny & Wound Panel (SWADE)](https://github.com/Arga-Mods/argas-benny-and-wound-panel-swade)** – A panel for quick adjustment of Bennies, Wounds, and Fatigue on selected tokens. Designed for Savage Worlds.
-* **[Arga's SWADE SciFi Companion (German)](https://github.com/Arga-Mods/argas-swade-scifi-companion-german)** - A complete German translation of the English ***SWADE Science Fiction Companion*** premium module.
-* **[Arga's SWADE Translation (German)](https://github.com/Arga-Mods/argas-swade-translation-german)** - A complete German translation of the English ***SWADE Core Rules*** premium module.
+<p align="center"><a href="https://github.com/Arga-Mods"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Arga-Mods/Arga-Mods/main/assets/more-en-dark.svg"><img src="https://raw.githubusercontent.com/Arga-Mods/Arga-Mods/main/assets/more-en-light.svg" width="560" alt="More modules by Arga"></picture></a></p>
 
 ---
 
